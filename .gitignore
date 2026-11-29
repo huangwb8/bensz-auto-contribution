@@ -89,5 +89,6 @@ dmypy.json
 # local-config.yml
 # *.backup
 .bensz-api/
+.bac-private/
 docs/deploy/20*/
 docs/ideas/

@@ -1,0 +1,213 @@
+import copy
+import io
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+from bac.adapters.cli import main
+from bac.core.hash_chain import attach_event_hash, sha256_digest
+from bac.core.verify import verify_events
+from bac.service.event_builder import build_human_input_event
+from bac.service.human_input import append_human_input
+from bac.storage.bac_file import DEFAULT_BAC_FILE, append_event, read_events
+
+
+def run(root, monkeypatch, capsys, *args, stdin=""):
+    monkeypatch.setattr("sys.stdin", io.StringIO(stdin))
+    code = main(["--root", str(root), *args])
+    return code, capsys.readouterr()
+
+
+def hook_payload(root, **kwargs):
+    return json.dumps({
+        "hook_event_name": "UserPromptSubmit", "cwd": str(root),
+        "session_id": "session-1", "turn_id": "turn-1", "prompt": "继续", **kwargs,
+    })
+
+
+def test_codex_steers_keep_distinct_human_inputs(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    hook = hook_payload(tmp_path)
+    notices = []
+    for _ in range(2):
+        code, output = run(tmp_path, monkeypatch, capsys, "input", "codex-hook", stdin=hook)
+        assert code == 0 and not output.err and "继续" not in output.out
+        notices.append(json.loads(output.out)["hookSpecificOutput"]["additionalContext"])
+    code, _ = run(tmp_path, monkeypatch, capsys, "input", "record", "--host", "codex",
+                  "--session-id", "session-1", stdin="继续")
+    assert code == 0
+    retry = ("input", "record", "--host", "codex", "--session-id", "session-1", "--message-index", "3", "--json")
+    code, output = run(tmp_path, monkeypatch, capsys, *retry, stdin="继续")
+    assert code == 0 and json.loads(output.out)["status"] == "skipped"
+
+    events = read_events(tmp_path / DEFAULT_BAC_FILE)[1:]
+    assert [e["source_type"] for e in events] == ["human"] * 3
+    provenance = [e["payload"]["input_provenance"] for e in events]
+    assert [p["message_index"] for p in provenance] == [1, 2, 3]
+    assert [p["turn_id"] for p in provenance[:2]] == ["turn-1", "turn-1"]
+    assert len({p["message_hash"] for p in provenance}) == 1
+    assert [e["payload"]["prompt_text"] for e in events] == ["继续"] * 3
+    assert all(event["event_hash"] in notice for event, notice in zip(events, notices))
+
+
+def test_original_prompt_is_exact_and_export_is_explicit(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    prompt = "  请记录原始输入\r\n" + "中" * 4300 + "\r\n  "
+    path = tmp_path / "prompt.txt"
+    path.write_bytes(prompt.encode("utf-8"))
+    code, _ = run(tmp_path, monkeypatch, capsys, "input", "record",
+                  "--message-file", str(path), "--summary", "本轮需求摘要")
+    assert code == 0
+    code, normal = run(tmp_path, monkeypatch, capsys, "inspect", "--human", "--json")
+    assert code == 0 and "prompt_text" not in json.loads(normal.out)[0]
+    code, export = run(tmp_path, monkeypatch, capsys, "inspect", "--human", "--include-prompt", "--json")
+    item, = json.loads(export.out)
+    assert item["prompt_text"] == prompt and item["summary"] == "本轮需求摘要"
+    assert item["input_provenance"]["recorded_full_text"] is True
+    assert item["input_provenance"]["prompt_text_hash"] == sha256_digest(prompt.encode("utf-8"))
+
+    events = read_events(tmp_path / DEFAULT_BAC_FILE)
+    assert not verify_events(events).errors
+    tampered = copy.deepcopy(events[-1])
+    tampered["payload"]["prompt_text"] = prompt.lstrip()
+    tampered = attach_event_hash(tampered)
+    assert any("prompt_text_hash" in error for error in verify_events([events[0], tampered]).errors)
+
+
+def test_codex_hook_omits_raw_secrets_and_scope(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    run(root, monkeypatch, capsys, "init", "--mode", "local")
+    args = ("input", "codex-hook")
+    for payload in (hook_payload(tmp_path), hook_payload(root, agent_id="subagent"), hook_payload(root, prompt="")):
+        code, _ = run(root, monkeypatch, capsys, *args, stdin=payload)
+        assert code == 0
+    code, output = run(root, monkeypatch, capsys, *args, stdin=hook_payload(root, prompt="password=synthetic-fixture-secret"))
+    assert code == 0 and "synthetic-fixture-secret" not in output.out and not output.err
+    assert "sensitive_pattern" in output.out
+    genesis, event = read_events(root / DEFAULT_BAC_FILE)
+    assert "synthetic-fixture-secret" not in json.dumps(event)
+    payload = event["payload"]
+    assert "prompt_text" not in payload
+    assert payload["input_provenance"]["recorded_full_text"] is False
+    assert payload["input_provenance"]["prompt_omission_reason"] == "sensitive_pattern"
+    assert not verify_events([genesis, event]).errors
+
+
+def test_claude_hook_accepts_no_turn_id_and_has_independent_session_indices(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    hook = json.loads(hook_payload(tmp_path))
+    code, _ = run(tmp_path, monkeypatch, capsys, "input", "hook", "--host", "codex", stdin=json.dumps(hook))
+    assert code == 0
+
+    del hook["turn_id"]
+    hook["agent_type"] = "custom-main-agent"
+    hook["prompt"] = "  继续\r\n"
+    args = ("input", "hook", "--host", "claude-code")
+    notices = []
+    for _ in range(2):
+        code, output = run(tmp_path, monkeypatch, capsys, *args, stdin=json.dumps(hook))
+        assert code == 0 and not output.err and "继续" not in output.out
+        notices.append(json.loads(output.out)["hookSpecificOutput"]["additionalContext"])
+
+    genesis, codex, *claude = read_events(tmp_path / DEFAULT_BAC_FILE)
+    assert codex["payload"]["input_provenance"]["message_index"] == 1
+    assert codex["payload"]["prompt_text"] == "继续"
+    for index, (event, notice) in enumerate(zip(claude, notices, strict=True), start=1):
+        payload = event["payload"]
+        provenance = payload["input_provenance"]
+        assert event["source_type"] == "human" and event["event_hash"] in notice
+        assert provenance["host"] == "claude-code" and provenance["message_index"] == index
+        assert "turn_id" not in provenance and payload["prompt_text"] == hook["prompt"]
+    assert not verify_events([genesis, codex, *claude]).errors
+
+
+def test_claude_hook_skips_agent_and_background_notifications(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    hook = json.loads(hook_payload(tmp_path))
+    del hook["turn_id"]
+    args = ("input", "hook", "--host", "claude-code")
+    messages = (
+        dict(hook, agent_id="agent-one"),
+        dict(hook, hook_event_name="Stop"),
+        dict(hook, prompt="  <task-notification>tool result</task-notification>\n"),
+        dict(hook, prompt='<cross-session-message from="worker">result</cross-session-message>'),
+        dict(hook, prompt='<teammate-message teammate_id="worker">result</teammate-message>'),
+        dict(hook, prompt='<channel source="service">incoming event</channel>'),
+    )
+    for message in messages:
+        code, output = run(tmp_path, monkeypatch, capsys, *args, stdin=json.dumps(message))
+        assert code == 0 and not output.out and not output.err
+    assert len(read_events(tmp_path / DEFAULT_BAC_FILE)) == 1
+
+    hook["prompt"] = "请检查代码是否支持 <task-notification> 标签。"
+    code, _ = run(tmp_path, monkeypatch, capsys, *args, stdin=json.dumps(hook))
+    assert code == 0 and len(read_events(tmp_path / DEFAULT_BAC_FILE)) == 2
+
+
+def test_concurrent_auto_indices_are_unique(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    path = tmp_path / DEFAULT_BAC_FILE
+
+    def submit(_):
+        receipt, _ = append_human_input(tmp_path, path, text="继续", host="codex", session_id="same",
+                                        channel="ai_tool_user_message", turn_id="same-turn")
+        return receipt
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(submit, range(4)))
+    assert sorted(r["message_index"] for r in results) == [1, 2, 3, 4]
+    assert not verify_events(read_events(path)).errors
+
+
+def test_prompt_size_fallback_and_raw_fields_require_provenance(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    monkeypatch.setattr("bac.service.event_builder.MAX_MEMBER_UNCOMPRESSED_BYTES", 4096)
+    code, output = run(tmp_path, monkeypatch, capsys, "input", "record", "--json", stdin="中" * 4500)
+    assert code == 0 and json.loads(output.out)["prompt_omission_reason"] == "event_size_limit"
+    events = read_events(tmp_path / DEFAULT_BAC_FILE)
+    assert events[-1]["payload"]["input_provenance"]["prompt_omission_reason"] == "event_size_limit"
+    assert "prompt_text" not in events[-1]["payload"]
+    assert not verify_events(events).errors
+
+    forged = copy.deepcopy(events[-1])
+    forged["payload"]["prompt_text"] = "fake raw text"
+    report = verify_events([events[0], attach_event_hash(forged)])
+    assert any("requires input_provenance.recorded_full_text=true" in e for e in report.errors)
+
+    misattributed = copy.deepcopy(events[-1])
+    del misattributed["payload"]["intent_summary"]
+    misattributed["source_type"] = "ai"
+    misattributed["event_type"] = "ai_generation"
+    report = verify_events([events[0], attach_event_hash(misattributed)])
+    assert any("input_provenance requires a human input event" in e for e in report.errors)
+
+
+def test_prompt_log_preserves_source_lines_and_skips_legacy_import(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    path = tmp_path / DEFAULT_BAC_FILE
+    genesis, = read_events(path)
+    legacy = build_human_input_event(
+        root=tmp_path, prev_event_hash=genesis["event_hash"], text="第一行\n第二行",
+        channel="prompt_log", source_path="Prompts.md", start_line=2, end_line=4,
+    )
+    payload = legacy["payload"]
+    del payload["prompt_text"]
+    provenance = payload["input_provenance"]
+    del provenance["prompt_text_hash"]
+    provenance["recorded_full_text"] = False
+    legacy = attach_event_hash(legacy)
+    append_event(path, legacy)
+
+    raw = "  本轮输入  \r\n\r\n继续\r\n"
+    (tmp_path / "Prompts.md").write_bytes(("# Prompts\r\n第一行\r\n\r\n第二行\r\n---\r\n" + raw).encode("utf-8"))
+    args = ("input", "import-log", "--json")
+    code, output = run(tmp_path, monkeypatch, capsys, *args)
+    result = json.loads(output.out)
+    assert code == 0 and (result["recorded"], result["skipped"]) == (1, 1)
+    _, old_event, imported = read_events(path)
+    assert old_event == legacy
+    assert imported["payload"]["prompt_text"] == raw
+    assert not verify_events(read_events(path)).errors
+    code, output = run(tmp_path, monkeypatch, capsys, *args)
+    result = json.loads(output.out)
+    assert code == 0 and (result["recorded"], result["skipped"]) == (0, 2)

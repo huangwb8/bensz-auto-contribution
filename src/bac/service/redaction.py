@@ -25,6 +25,10 @@ SECRET_PATTERNS = [
 ]
 
 
+def contains_sensitive_text(text: str) -> bool:
+    return any(pattern.search(text) for pattern in SECRET_PATTERNS)
+
+
 def redact_data(value: Any) -> tuple[Any, list[dict[str, str]]]:
     redactions: list[dict[str, str]] = []
     redacted = _redact_value(deepcopy(value), "$", redactions)

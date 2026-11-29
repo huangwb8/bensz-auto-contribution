@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from bac.core.hash_chain import hash_json, is_sha256, sha256_digest
-from bac.core.intent import MAX_INTENT_SUMMARY_LENGTH
+from bac.core.intent import HUMAN_INPUT_FORMAT, MAX_INTENT_SUMMARY_LENGTH, human_input_message_hash, normalize_human_input_message
 from bac.service.redaction import redact_data
 
 
-HUMAN_INPUT_FORMAT = "bac.human_input.v1"
 HUMAN_INPUT_CLASSIFICATIONS = {"instruction", "review", "approval"}
 HUMAN_INPUT_EVENT_TYPES = {
     "instruction": "human_instruction",
@@ -29,8 +28,7 @@ MAX_HUMAN_INPUT_EXCERPT_LENGTH = 240
 def collect_project_context(
     root: Path, project_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    repo_root = _git(root, "rev-parse", "--show-toplevel") or str(root.resolve())
-    root_path = str(Path(repo_root).resolve())
+    root_path = str(resolve_project_root(root))
     git_remote = _git(root, "config", "--get", "remote.origin.url")
     git_commit = _git(root, "rev-parse", "HEAD")
     git_branch = _git(root, "branch", "--show-current")
@@ -53,6 +51,11 @@ def collect_project_context(
         "git_branch": git_branch,
         "worktree_dirty": dirty,
     }
+
+
+def resolve_project_root(root: Path) -> Path:
+    repo_root = _git(root, "rev-parse", "--show-toplevel")
+    return Path(repo_root).resolve() if repo_root else root.resolve()
 
 
 def collect_file_snapshots(root: Path, paths: list[str]) -> list[dict[str, Any]]:
@@ -154,15 +157,6 @@ def _file_identity(value: os.stat_result) -> tuple[int, ...]:
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
 
 
-def normalize_human_input_message(text: str) -> str:
-    return text.replace("\r\n", "\n").replace("\r", "\n").strip()
-
-
-def human_input_message_hash(text: str) -> str:
-    normalized = normalize_human_input_message(text)
-    return sha256_digest((HUMAN_INPUT_FORMAT + "\n" + normalized).encode("utf-8"))
-
-
 def classify_human_input_message(text: str, explicit: str | None = None) -> str:
     if explicit:
         if explicit not in HUMAN_INPUT_CLASSIFICATIONS:
@@ -184,6 +178,7 @@ def build_human_input_evidence(
     host: str | None = None,
     session_id: str | None = None,
     message_index: int | None = None,
+    turn_id: str | None = None,
     classification: str | None = None,
     source_path: str | None = None,
     start_line: int | None = None,
@@ -196,6 +191,8 @@ def build_human_input_evidence(
         raise ValueError("human input message is empty")
     if not channel:
         raise ValueError("human input channel is required")
+    if message_index is not None and (type(message_index) is not int or message_index < 1):
+        raise ValueError("human input message index must be a positive integer")
 
     resolved_classification = classify_human_input_message(normalized, classification)
     message_hash = human_input_message_hash(normalized)
@@ -226,6 +223,8 @@ def build_human_input_evidence(
         provenance["session_id"] = session_id
     if message_index is not None:
         provenance["message_index"] = message_index
+    if turn_id is not None:
+        provenance["turn_id"] = turn_id
     if source_path:
         provenance["source_path"] = source_path
     if start_line is not None:
@@ -262,15 +261,20 @@ def human_input_event_type(classification: str) -> str:
 
 def parse_prompt_log_blocks(text: str) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
+    source_lines = text.splitlines(keepends=True)
     current: list[str] = []
     current_start: int | None = None
     in_fence = False
 
     def flush(end_line: int) -> None:
         nonlocal current, current_start
-        block_text = normalize_human_input_message("\n".join(current))
-        if block_text and current_start is not None:
-            blocks.append({"text": block_text, "start_line": current_start, "end_line": end_line})
+        legacy_text = normalize_human_input_message("\n".join(current))
+        if legacy_text and current_start is not None:
+            block_text = "".join(source_lines[current_start - 1:end_line])
+            block = {"text": block_text, "start_line": current_start, "end_line": end_line}
+            if normalize_human_input_message(block_text) != legacy_text:
+                block["legacy_message_hash"] = human_input_message_hash(legacy_text)
+            blocks.append(block)
         current = []
         current_start = None
 
@@ -301,7 +305,7 @@ def parse_prompt_log_blocks(text: str) -> list[dict[str, Any]]:
             current_start = line_number
         current.append(line)
 
-    flush(len(text.splitlines()))
+    flush(len(source_lines))
     return blocks
 
 

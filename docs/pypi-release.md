@@ -19,6 +19,7 @@
 
 ```bash
 python -m pip install --upgrade build twine pytest
+python -m pip install '.[mcp]'
 python -m pytest -q
 rm -rf dist
 python -m build

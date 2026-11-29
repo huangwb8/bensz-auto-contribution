@@ -17,6 +17,8 @@ def timeline(
     since: str | None = None,
     until: str | None = None,
     on: str | None = None,
+    *,
+    include_prompt: bool = False,
 ) -> list[dict[str, Any]]:
     filtered = filter_events(events, source_type=source_type, since=since, until=until, on=on)
     selected = filtered[-limit:] if limit else filtered
@@ -52,6 +54,9 @@ def timeline(
         }
         if isinstance(provenance, dict):
             item["input_provenance"] = _input_provenance_summary(provenance)
+            if include_prompt and is_human_input_event(event) and provenance.get("recorded_full_text") is True:
+                if isinstance(prompt := payload.get("prompt_text"), str):
+                    item["prompt_text"] = prompt
             if isinstance(event.get("event_hash"), str) and event["event_hash"] in supplements:
                 item["intent_supplements"] = supplements[event["event_hash"]]
         if isinstance(payload, dict) and isinstance(payload.get("intent_summary"), dict):
@@ -169,10 +174,13 @@ def _input_provenance_summary(provenance: dict[str, Any]) -> dict[str, Any]:
         "session_id",
         "message_index",
         "message_hash",
+        "turn_id",
         "source_path",
         "start_line",
         "end_line",
         "classification",
         "recorded_full_text",
+        "prompt_text_hash",
+        "prompt_omission_reason",
     )
     return {key: provenance[key] for key in keys if key in provenance}

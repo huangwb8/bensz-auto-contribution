@@ -18,14 +18,12 @@ from bac.core.container import (
     event_sequence,
 )
 from bac.core.hash_chain import compute_event_hash, is_sha256
-from bac.core.intent import validate_intent_metadata
+from bac.core.intent import HUMAN_INPUT_FORMAT, is_human_input_event, validate_intent_metadata
 from bac.core.schema import FORMAT_VERSION, parse_created_at, validate_event_schema, validate_event_source_policy
 
-HUMAN_INPUT_FORMAT = "bac.human_input.v1"
 HUMAN_INPUT_EVIDENCE_TYPES = {"human_input_message", "prompt_log_block"}
 HUMAN_INPUT_CLASSIFICATIONS = {"instruction", "review", "approval"}
 AI_ACTIVITY_EVENT_TYPES = {"ai_plan", "ai_generation"}
-FORBIDDEN_HUMAN_INPUT_TEXT_KEYS = {"full_text", "raw_text", "message", "prompt_text"}
 
 
 @dataclass
@@ -323,11 +321,8 @@ def _validate_human_input_provenance(event: dict[str, Any], errors: list[str]) -
         errors.append(f"event {event_id}: payload.input_provenance must be an object")
         return False
 
-    _append_forbidden_human_input_text_errors(event_id, payload, "payload", errors)
-    evidence = event.get("evidence")
-    if isinstance(evidence, list):
-        _append_forbidden_human_input_text_errors(event_id, evidence, "evidence", errors)
-
+    if not is_human_input_event(event):
+        errors.append(f"event {event_id}: input_provenance requires a human input event")
     if provenance.get("format") != HUMAN_INPUT_FORMAT:
         errors.append(f"event {event_id}: input_provenance.format must be {HUMAN_INPUT_FORMAT}")
     channel = provenance.get("channel")
@@ -339,8 +334,6 @@ def _validate_human_input_provenance(event: dict[str, Any], errors: list[str]) -
     recorded_full_text = provenance.get("recorded_full_text")
     if not isinstance(recorded_full_text, bool):
         errors.append(f"event {event_id}: input_provenance.recorded_full_text must be a boolean")
-    elif recorded_full_text:
-        errors.append(f"event {event_id}: input_provenance.recorded_full_text must be false by default")
     classification = provenance.get("classification")
     if not isinstance(classification, str) or classification not in HUMAN_INPUT_CLASSIFICATIONS:
         errors.append(f"event {event_id}: input_provenance.classification must be one of {sorted(HUMAN_INPUT_CLASSIFICATIONS)}")
@@ -350,8 +343,11 @@ def _validate_human_input_provenance(event: dict[str, Any], errors: list[str]) -
         if not isinstance(source_path, str) or not source_path or Path(source_path).is_absolute() or ".." in Path(source_path).parts:
             errors.append(f"event {event_id}: input_provenance.source_path must be a relative project path")
     _validate_optional_positive_int(event_id, provenance, "message_index", errors)
+    if "turn_id" in provenance and (not isinstance(provenance["turn_id"], str) or not provenance["turn_id"].strip()):
+        errors.append(f"event {event_id}: input_provenance.turn_id must be a non-empty string")
     _validate_line_range(event_id, provenance, errors)
 
+    evidence = event.get("evidence")
     if not isinstance(evidence, list):
         return True
     matching_evidence = [
@@ -381,7 +377,7 @@ def _validate_optional_positive_int(
     key: str,
     errors: list[str],
 ) -> None:
-    if key in value and (not isinstance(value.get(key), int) or value.get(key) < 1):
+    if key in value and (type(value[key]) is not int or value[key] < 1):
         errors.append(f"event {event_id}: input_provenance.{key} must be a positive integer")
 
 
@@ -397,23 +393,6 @@ def _validate_line_range(
         return
     if not isinstance(start, int) or start < 1 or not isinstance(end, int) or end < start:
         errors.append(f"event {event_id}: {label}.start_line/end_line must be positive and ordered")
-
-
-def _append_forbidden_human_input_text_errors(
-    event_id: str,
-    value: Any,
-    path: str,
-    errors: list[str],
-) -> None:
-    if isinstance(value, dict):
-        for key, item in value.items():
-            item_path = f"{path}.{key}"
-            if key in FORBIDDEN_HUMAN_INPUT_TEXT_KEYS:
-                errors.append(f"event {event_id}: {item_path} must not store full human input text")
-            _append_forbidden_human_input_text_errors(event_id, item, item_path, errors)
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _append_forbidden_human_input_text_errors(event_id, item, f"{path}[{index}]", errors)
 
 
 def _is_ai_activity(event: dict[str, Any]) -> bool:

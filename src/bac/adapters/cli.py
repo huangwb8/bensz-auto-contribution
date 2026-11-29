@@ -16,6 +16,7 @@ from pathlib import Path
 from secrets import token_hex
 from typing import Any
 
+from bac.adapters.harnesses import HARNESSES, NATIVE_HOOKS, canonical_harness_id
 from bac.core.anchor import (
     build_anchor_request,
     compute_anchor_hash,
@@ -23,7 +24,7 @@ from bac.core.anchor import (
     verify_anchor_receipt,
 )
 from bac.core.canonicalize import canonical_json
-from bac.core.hash_chain import attach_event_hash, is_sha256
+from bac.core.hash_chain import is_sha256
 from bac.core.schema import EVENT_TYPES, SOURCE_TYPES, TRUST_LEVELS
 from bac.core.verify import verify_bac_file
 from bac.report.inspect import timeline
@@ -34,13 +35,12 @@ from bac.service.event_builder import (
     build_record_event,
     default_actor,
 )
-from bac.service.evidence import collect_intent_references, collect_project_context, parse_prompt_log_blocks
-from bac.service.redaction import redact_data
+from bac.service.evidence import collect_project_context, parse_prompt_log_blocks, resolve_project_root
+from bac.service.human_input import append_human_input, find_human_input_event, human_input_idempotency_key
 from bac.service.repair import repair_stale_tail
 from bac.storage.bac_file import (
     DEFAULT_BAC_FILE,
     append_event,
-    current_head_hash,
     initialize_bac_file,
     locked_bac_file,
     read_events,
@@ -94,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     input_parser = subparsers.add_parser("input", help="record human input received by an AI tool host")
     input_subparsers = input_parser.add_subparsers(dest="input_command", required=True)
-    input_record = input_subparsers.add_parser("record", help="append a redacted human input event")
+    input_record = input_subparsers.add_parser("record", help="append a human input event with the original prompt")
     input_record.add_argument("--channel", default="ai_tool_user_message")
     input_record.add_argument("--host", help="AI tool host, such as codex or claude-code")
     input_record.add_argument("--session-id")
@@ -107,7 +107,24 @@ def build_parser() -> argparse.ArgumentParser:
     input_record.add_argument("--reference-json", help="reference list with path, host reading hash and optional locator")
     input_record.add_argument("--json", action="store_true", help="print machine-readable output")
     input_record.set_defaults(func=_cmd_input_record)
-    input_import = input_subparsers.add_parser("import-log", help="import redacted human input from a prompt log")
+    input_hook = input_subparsers.add_parser("hook", help="capture a host UserPromptSubmit event from stdin")
+    input_hook.add_argument("--host", choices=NATIVE_HOOKS, required=True)
+    input_hook.set_defaults(func=_cmd_input_hook)
+    codex_hook = input_subparsers.add_parser("codex-hook", help="capture a Codex UserPromptSubmit event from stdin")
+    codex_hook.set_defaults(func=_cmd_input_hook, host="codex")
+    harness_list = input_subparsers.add_parser("harnesses", help="list known harness IDs and BAC entry points")
+    harness_list.add_argument("--json", action="store_true", help="print machine-readable output")
+    harness_list.set_defaults(func=_cmd_input_harnesses)
+    mcp = input_subparsers.add_parser("mcp", help="serve the BAC human input tool over local stdio MCP")
+    mcp_config = input_subparsers.add_parser("mcp-config", help="export local MCP settings for a host or CC Switch")
+    for command in (mcp, mcp_config):
+        command.add_argument("--host", type=canonical_harness_id, required=True, help="harness ID or CC Switch app ID")
+    for command in (input_record, input_hook, codex_hook, mcp, mcp_config):
+        # Accept the former opt-in for existing host configurations.
+        command.add_argument("--store-prompt", action="store_true", help=argparse.SUPPRESS)
+    mcp.set_defaults(func=_cmd_input_mcp)
+    mcp_config.set_defaults(func=_cmd_input_mcp_config)
+    input_import = input_subparsers.add_parser("import-log", help="import original human input blocks from a prompt log")
     input_import.add_argument("--source-file", default="Prompts.md")
     input_import.add_argument("--json", action="store_true", help="print machine-readable output")
     input_import.set_defaults(func=_cmd_input_import_log)
@@ -138,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
     inspect.add_argument("--since", help="include events at or after a UTC date or ISO-8601 timestamp")
     inspect.add_argument("--until", help="include events through a UTC date or before an ISO-8601 timestamp")
     inspect.add_argument("--on", help="include events on a single UTC date in YYYY-MM-DD format")
+    inspect.add_argument("--include-prompt", action="store_true", help="include stored original prompts with --json")
     inspect.add_argument("--json", action="store_true", help="print machine-readable output")
     inspect.set_defaults(func=_cmd_inspect)
 
@@ -306,68 +324,82 @@ def _cmd_record(args: argparse.Namespace) -> int:
 
 def _cmd_input_record(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
-    bac_path = _bac_path(root, args.bac_file)
-    text = _read_message_text(args.message_file)
     references = _intent_references(args)
     if references and args.summary is None:
         raise ValueError("intent references require an explicit summary")
-    with locked_bac_file(bac_path):
-        events = read_events(bac_path)
-        if not events:
-            raise FileNotFoundError(f"BAC file is empty or missing: {bac_path}")
-        head_hash = events[-1].get("event_hash")
-        if not isinstance(head_hash, str):
-            raise ValueError("current BAC head is missing event_hash")
+    bac_path = _bac_path(root, args.bac_file)
+    output, events = append_human_input(
+        root, bac_path, text=_read_message_text(args.message_file),
+        references=references, channel=args.channel, host=args.host,
+        session_id=args.session_id, message_index=args.message_index, classification=args.classification,
+        summary=args.summary, summary_source=args.summary_source,
+    )
+    if output["recorded"]:
+        _maybe_auto_anchor(root, bac_path, events, output)
+    _print_output(output, args.json)
+    return 0
 
-        draft = build_human_input_event(
-            root=root,
-            project_binding=events[-1]["project"],
-            prev_event_hash=head_hash,
-            text=text,
-            channel=args.channel,
-            host=args.host,
-            session_id=args.session_id,
-            message_index=args.message_index,
-            classification=args.classification,
-            summary=args.summary,
-            summary_source=args.summary_source,
-        )
-        existing = _find_human_input_event(events, _human_input_idempotency_key(draft))
-        if existing:
-            output = {
-                "status": "skipped",
-                "recorded": 0,
-                "skipped": 1,
-                "event_id": existing.get("event_id"),
-                "event_type": existing.get("event_type"),
-                "head_hash": head_hash,
-                "input_event_hash": existing.get("event_hash"),
-                "message_hash": existing["payload"]["input_provenance"]["message_hash"],
-            }
-            _print_output(output, args.json)
+
+def _cmd_input_hook(args: argparse.Namespace) -> int:
+    hook = NATIVE_HOOKS[args.host]
+    try:
+        event = _json_object(_read_message_text(None), "hook input")
+        submission = hook.parse(event)
+        if submission is None:
+            return 0
+        root = resolve_project_root(submission.cwd)
+        if args.root != "." and root != Path(args.root).resolve():
+            return 0
+        bac_path = _bac_path(root, args.bac_file)
+        if not bac_path.is_file():
             return 0
 
-        # Evidence collection follows deduplication so a retry does not depend
-        # on references still being available or overwrite earlier observations.
-        if references:
-            collected, redactions = redact_data(collect_intent_references(root, references))
-            draft["evidence"].extend(collected)
-            draft["redactions"].extend(redactions)
-            draft = attach_event_hash(draft)
-        append_event(bac_path, draft, lock=False)
-    output = {
-        "status": "recorded",
-        "recorded": 1,
-        "skipped": 0,
-        "event_id": draft["event_id"],
-        "event_type": draft["event_type"],
-        "head_hash": draft["event_hash"],
-        "input_event_hash": draft["event_hash"],
-        "message_hash": draft["payload"]["input_provenance"]["message_hash"],
-        "redactions": draft["redactions"],
-    }
-    _maybe_auto_anchor(root, bac_path, events, output)
-    _print_output(output, args.json)
+        result, _ = append_human_input(
+            root, bac_path, text=submission.text, channel="ai_tool_user_message", host=args.host,
+            session_id=submission.session_id, turn_id=submission.turn_id,
+        )
+    except (OSError, ValueError):
+        # Both hosts reserve exit 2 for a blocking hook. Avoid echoing arbitrary stdin or ledger data.
+        print(f"BAC could not record the {args.host} input; check the hook payload and run bac verify.", file=sys.stderr)
+        return 1
+    context = (f"BAC captured this human submission as {result['input_event_hash']}. "
+               "Use this value as --input-event-hash when appending an AI interpretation.")
+    if args.bac_file != DEFAULT_BAC_FILE:
+        context += f" Pass --bac-file {canonical_json(args.bac_file)} as a global option."
+    if omission := result.get("prompt_omission_reason"):
+        context += f" Original prompt omitted ({omission})."
+    print(canonical_json(hook.render(context)))
+    return 0
+
+
+def _cmd_input_harnesses(args: argparse.Namespace) -> int:
+    hosts = [harness.to_dict() for harness in HARNESSES]
+    if args.json:
+        print(canonical_json({"harnesses": hosts}))
+    else:
+        for host in hosts:
+            print(f"{host['id']}\t{host['cc_switch_id']}\t{', '.join(host['modes'])}")
+    return 0
+
+
+def _cmd_input_mcp_config(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    launch_args = ["-m", "bac", "--root", str(root), "--bac-file", args.bac_file, "input", "mcp", "--host", args.host]
+    name = "bac_" + args.host.replace("-", "_")
+    print(json.dumps({"mcpServers": {name: {"command": os.path.abspath(sys.executable), "args": launch_args}}}, indent=2))
+    return 0
+
+
+def _cmd_input_mcp(args: argparse.Namespace) -> int:
+    try:
+        from bac.adapters.input_mcp import run_input_server
+    except ModuleNotFoundError as exc:
+        if exc.name != "mcp":
+            raise
+        raise ValueError("MCP support requires installing 'bensz-auto-contribution[mcp]'") from None
+
+    root = Path(args.root).resolve()
+    run_input_server(root, _bac_path(root, args.bac_file), host=args.host)
     return 0
 
 
@@ -391,7 +423,7 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
         _print_output(output, args.json)
         return 0
 
-    blocks = parse_prompt_log_blocks(absolute_source.read_text(encoding="utf-8"))
+    blocks = parse_prompt_log_blocks(_read_message_text(str(absolute_source)))
     recorded = 0
     skipped = 0
     imported_events: list[dict[str, Any]] = []
@@ -414,9 +446,18 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
                 start_line=block["start_line"],
                 end_line=block["end_line"],
             )
-            if _find_human_input_event(known_events, _human_input_idempotency_key(event)):
+            key = human_input_idempotency_key(event)
+            if find_human_input_event(known_events, key):
                 skipped += 1
                 continue
+            legacy_hash = block.get("legacy_message_hash")
+            if legacy_hash:
+                legacy = find_human_input_event(known_events, (*key[:-1], legacy_hash))
+                if legacy and legacy["payload"]["input_provenance"]["recorded_full_text"] is False and (
+                    "prompt_omission_reason" not in legacy["payload"]["input_provenance"]
+                ):
+                    skipped += 1
+                    continue
             append_event(bac_path, event, lock=False)
             known_events.append(event)
             imported_events.append(event)
@@ -429,6 +470,11 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
         "source_file": source_path.as_posix(),
         "head_hash": known_events[-1].get("event_hash"),
         "event_ids": [event["event_id"] for event in imported_events],
+        "prompt_omissions": {
+            event["event_id"]: reason
+            for event in imported_events
+            if (reason := event["payload"]["input_provenance"].get("prompt_omission_reason"))
+        },
     }
     if recorded:
         _maybe_auto_anchor(root, bac_path, events, output)
@@ -510,6 +556,8 @@ def _cmd_repair_stale_tail(args: argparse.Namespace) -> int:
 
 def _cmd_inspect(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
+    if args.include_prompt and not args.json:
+        raise ValueError("--include-prompt requires --json")
     source_type = args.source_type
     if args.human:
         if source_type and source_type != "human":
@@ -523,6 +571,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         since=args.since,
         until=args.until,
         on=args.on,
+        include_prompt=args.include_prompt,
     )
     if args.json:
         print(canonical_json(items))
@@ -783,8 +832,9 @@ def _validate_record_payload_against_ledger(
 
 def _read_message_text(message_file: str | None) -> str:
     if message_file:
-        return Path(message_file).read_text(encoding="utf-8")
-    return sys.stdin.read()
+        return Path(message_file).read_bytes().decode("utf-8")
+    stream = getattr(sys.stdin, "buffer", None)
+    return stream.read().decode("utf-8") if stream is not None else sys.stdin.read()
 
 
 def _project_relative_path(root: Path, raw_path: str) -> Path:
@@ -795,45 +845,6 @@ def _project_relative_path(root: Path, raw_path: str) -> Path:
     except ValueError as exc:
         raise ValueError(f"source-file is outside project root: {raw_path}") from exc
     return relative
-
-
-def _human_input_idempotency_key(event: dict[str, Any]) -> tuple[Any, ...]:
-    provenance = _input_provenance(event)
-    if not provenance:
-        return ()
-    channel = provenance.get("channel")
-    if channel == "prompt_log":
-        return (
-            channel,
-            provenance.get("source_path"),
-            provenance.get("start_line"),
-            provenance.get("end_line"),
-            provenance.get("message_hash"),
-        )
-    return (
-        channel,
-        provenance.get("host"),
-        provenance.get("session_id"),
-        provenance.get("message_index"),
-        provenance.get("message_hash"),
-    )
-
-
-def _find_human_input_event(events: list[dict[str, Any]], key: tuple[Any, ...]) -> dict[str, Any] | None:
-    if not key:
-        return None
-    for event in events:
-        if _human_input_idempotency_key(event) == key:
-            return event
-    return None
-
-
-def _input_provenance(event: dict[str, Any]) -> dict[str, Any] | None:
-    payload = event.get("payload")
-    if not isinstance(payload, dict):
-        return None
-    provenance = payload.get("input_provenance")
-    return provenance if isinstance(provenance, dict) else None
 
 
 def _maybe_auto_anchor(

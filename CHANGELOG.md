@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-29
+
+### Added（新增）
+
+- 新增 Codex 和 Claude Code 的 `UserPromptSubmit` 项目钩子。统一使用 `bac input hook --host …` 自动捕获，保留 `bac input codex-hook` 兼容入口。两个宿主各自分配会话内消息序号，成功入账后返回事件 hash。Claude Code 无需 `turn_id`，并过滤可识别的代理和后台通知。
+- 所有 BAC 人类输入入口统一保存原始 prompt，涵盖原生钩子、Shell、stdio MCP 和历史日志导入。原文保留空白与换行并使用独立 SHA-256 校验，摘要继续脱敏。可通过 `bac inspect --human --include-prompt --json` 导出原文，旧版配置中的 `--store-prompt` 仍可使用。
+- 新增覆盖 CC Switch 17 个宿主的注册表、`bac input harnesses`、本地 stdio MCP 和 `bac input mcp-config`。新宿主可使用自定义 ID，通过 MCP 或 Shell 显式转交人类文本。原生钩子、Shell 和 MCP 共用入账与去重服务，MCP 依赖为可选项。
+
+### Fixed（修复）
+
+- `bac input record` 已提供会话 ID 但缺少序号时，自动分配下一序号，避免合并同一会话中独立提交的相同内容。提供固定会话和序号的重试继续复用原记录。
+
+### Changed（变更）
+
+- Python 包和 BAC Anchor Server 镜像更新至 `1.4.0`，GitHub Release 使用 `v1.4.0`，PyPI 通过本机直传。BAC Viewer 已采用目标版本 `0.1.4`，本次沿用该版本。
+- 更新双语 README、接入教程、项目约定和发布模板，说明原文记录、私有账本和跨宿主配置。PyPI 构建工作流安装可选 MCP 依赖，运行相应集成测试。
+
 ## [1.3.9] - 2026-11-21
 
 ### Changed（变更）

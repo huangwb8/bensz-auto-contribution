@@ -866,7 +866,7 @@ class BacCoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--on cannot be combined"):
             timeline([], on="2026-05-31", since="2026-05-01")
 
-    def test_cli_records_human_input_without_full_prompt_and_is_idempotent(self) -> None:
+    def test_cli_omits_sensitive_full_prompt_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = _cli_env()
@@ -910,6 +910,7 @@ class BacCoreTests(unittest.TestCase):
             self.assertEqual(provenance["message_index"], 1)
             self.assertTrue(provenance["message_hash"].startswith("sha256:"))
             self.assertFalse(provenance["recorded_full_text"])
+            self.assertEqual(provenance["prompt_omission_reason"], "sensitive_pattern")
             self.assertNotIn(message_text, json.dumps(event, ensure_ascii=False))
             self.assertTrue(any(item.get("type") == "human_input_message" for item in event["evidence"]))
 
@@ -972,6 +973,8 @@ class BacCoreTests(unittest.TestCase):
             self.assertTrue(all(event["payload"]["input_provenance"]["channel"] == "prompt_log" for event in imported))
             self.assertTrue(all("source_path" in event["payload"]["input_provenance"] for event in imported))
             self.assertNotIn("abc123secret", json.dumps(imported, ensure_ascii=False))
+            self.assertEqual(output["prompt_omissions"], {imported[0]["event_id"]: "sensitive_pattern"})
+            self.assertEqual(imported[1]["payload"]["prompt_text"], "批准发布 release v1.2.3\n")
 
             duplicate = _run_bac(root, "input", "import-log", "--source-file", "Prompts.md", "--json", env=env)
 

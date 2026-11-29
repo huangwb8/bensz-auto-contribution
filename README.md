@@ -21,6 +21,8 @@ When a project is built with an AI coding tool, the final diff shows *what* chan
 
 **Bensz Auto Contribution (BAC)** is a small command-line tool that keeps that context in a project-bound `.bac` file. Think of it as a flight recorder for development: it records the sequence of human intent, AI work, tool observations, file evidence, and approvals so a team can review the journey later.
 
+**Cross-harness compatibility.** Keep one `.bac` ledger when a project moves between tools such as Codex, Claude Code, Gemini CLI, and OpenCode. The built-in catalog covers all 17 CC Switch harnesses. Codex and Claude Code offer native capture. Other harnesses can forward inputs explicitly over local MCP or Shell where supported, and future harnesses can use a custom ID. [Setup and verification coverage](docs/bac-tutorial.md#跨宿主显式接入)
+
 BAC is an audit aid, not a judge. It does not decide academic authorship, legal ownership, or who is ultimately responsible. It makes the process easier to explain and makes later tampering easier to notice.
 
 ### The idea in one minute
@@ -45,7 +47,7 @@ The source is deliberately about **where an event came from**, not a shortcut fo
 - **Record the process, not a retrospective story.** Capture intent and evidence near the time they occur.
 - **Approval is not authorship.** If a person accepts AI-generated code, keep the AI generation event and add a separate human approval event.
 - **Evidence over assertion.** File hashes, diffs, command exit codes, and test reports are more useful than an unchecked “done” label.
-- **Privacy by default.** Human input is represented by a redacted summary and a domain-separated hash; full private prompts and secrets are not written by default.
+- **Preserve human input.** BAC stores the original prompt and its own digest, with redacted summaries and excerpts for review.
 - **Be honest about security.** BAC is *tamper-evident*, not tamper-proof. A local hash chain cannot stop someone with write access from rewriting history; it can make the rewrite detectable. Optional signed remote receipts help with tail-truncation checks.
 - **Keep the human in the loop.** The ledger supports review and dispute reconstruction; it does not replace project policy or human judgment.
 
@@ -64,7 +66,7 @@ The same rule applies in every setting: record the source and evidence of each s
 ### Requirements and installation
 
 - Python 3.10+
-- No runtime third-party dependencies
+- The core CLI has no third-party dependencies. MCP integration uses the optional `mcp` extra.
 
 ```bash
 python -m pip install bensz-auto-contribution
@@ -99,7 +101,17 @@ bac verify
 bac inspect
 ```
 
-For a host integration, call `bac input record` when the user message arrives. It stores a low-sensitivity provenance record rather than the complete prompt. A `Prompts.md` import is available for backfill, but it is supplementary evidence, not the primary source.
+This checkout includes `UserPromptSubmit` hooks for Codex and Claude Code. Codex captures initial messages and mid-turn steering after you trust the hook in `/hooks`. Start Claude Code at the project root to load `.claude/settings.json`. Other hosts can call `bac input record --host <host-name>` when a user message arrives. A `Prompts.md` import provides supplementary evidence for historical inputs. See [host capture and original prompts](docs/bac-tutorial.md#宿主自动捕获与原文记录).
+
+For local MCP, run these commands at the project root and add the exported JSON to the host or CC Switch MCP settings.
+
+```bash
+python -m pip install -e '.[mcp]'
+bac input harnesses --json
+bac input mcp-config --host gemini-cli
+```
+
+Every human input entry point saves the original prompt, including native hooks, Shell, stdio MCP, and prompt log imports. Export the text with `bac inspect --human --include-prompt --json`. Use a private ledger for private input. BAC records an omission reason when the prompt matches a sensitive pattern or would exceed the event size limit.
 
 The host should read the authorized context and summarize the specific goal, adopted scope, constraints and acceptance criteria. Pass `--summary "..." --summary-source ai`; use `human` only for a human-provided summary. Explicit summaries accept 1–4000 characters and are redacted without silent shortening. No summary means a labeled excerpt, with intent still uninterpreted.
 
@@ -107,7 +119,7 @@ Use `--reference-json '[{"path":"docs/report.md","hash":"sha256:<64 hex digits>"
 
 ```bash
 bac input record --message-file /tmp/user-message.txt --json
-# Use input_event_hash from the response (also returned on a duplicate retry).
+# Use input_event_hash from the response. A retry with the same session and message index returns it again.
 bac record --event-type ai_generation --source-type ai \
   --input-event-hash 'sha256:<original input event hash>' \
   --summary "The user adopted all report stages: fix lost concurrent events, stale evidence hashes and missing error locations; preserve existing behavior."

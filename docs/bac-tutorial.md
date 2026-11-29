@@ -450,18 +450,66 @@ bac record \
 
 `input record`
 
-记录 AI tool 宿主刚收到的用户输入。它会生成 `source_type=human` 事件，并自动写入：
+记录 AI tool 宿主刚收到的用户输入。它会生成 `source_type=human` 事件，并写入以下字段。
 
 - `payload.input_provenance.format = bac.human_input.v1`
 - `channel`，默认是 `ai_tool_user_message`
-- 可选 `host`、`session_id` 和 `message_index`
+- 可选 `host`、`session_id` 和 `message_index`。给出会话 ID 而省略消息序号时，在写锁内分配下一序号。
 - `message_hash`，基于 BAC 域分离后的规范化文本计算
-- `recorded_full_text = false`
+- `recorded_full_text` 表示是否写入 `payload.prompt_text`。成功保存原文时为 `true`，并记录 `prompt_text_hash`。
 - `classification`，可为 `instruction`、`review` 或显式 `approval`
 - 脱敏 `summary` 和脱敏 `excerpt`
 - `payload.intent_summary`：显式标记摘要类型与撰写来源
 
-默认不会保存完整 prompt。`message_hash` 可用于审计和幂等跳过，但短 prompt 或容易猜测的 prompt 仍可能被字典验证，因此它不是零泄露隐私保证。
+所有输入入口都保存原始 prompt。`message_hash` 可用于审计和幂等跳过。短输入或容易猜测的输入仍可能通过字典匹配验证。
+
+### 宿主自动捕获与原文记录
+
+本仓库为 Codex 和 Claude Code 配置了 `UserPromptSubmit`。两个钩子共用写入逻辑，按宿主与会话在账本写锁内分配消息序号。钩子只做本地写入，跳过子代理、空文本和未初始化账本。每次成功写入后，宿主收到输入事件的 hash，可据此追加 AI 理解。
+
+- Codex 使用 `.codex/hooks.json`。在项目目录启动 Codex CLI，通过 `/hooks` 审阅并信任钩子。一次回合可包含多条补充输入，钩子保留宿主提供的 `turn_id`，并为每次提交分配独立序号。 [Codex hooks 官方文档](https://developers.openai.com/codex/hooks/)
+- Claude Code 使用 `.claude/settings.json`。从项目根目录启动即可加载项目设置。从子目录启动时可通过 `claude --settings /项目根目录/.claude/settings.json` 显式加载。Claude Code 提供会话 ID，未提供 Codex 的回合 ID。它也会将某些自动消息送进同一钩子，BAC 会跳过带代理 ID 或已知通知包裹的内容。宿主未标明来源且与普通输入同形的自动消息，单靠钩子无法可靠识别。 [Claude Code hooks 官方文档](https://code.claude.com/docs/en/hooks#userpromptsubmit)
+
+其它项目安装新版 BAC 后，在 `UserPromptSubmit` 中注册一次 `bac input hook --host codex` 或 `bac input hook --host claude-code`。其他宿主可在自己的提交入口通过标准输入调用 `bac input record --host <宿主名> --session-id <会话ID> --message-index <消息序号>`。消息序号应由宿主分配，重试时使用原值。原文为宿主交付的文本，图片、音频和附件内容不纳入原文记录。
+
+包含私有内容的输入应使用独立私有账本。本仓库已忽略 `.bac-private/`。
+
+```bash
+(
+  umask 077
+  bac --bac-file .bac-private/contribution.bac init --mode local
+)
+bac --bac-file .bac-private/contribution.bac input record \
+  --message-file ./path/to/prompt.txt --summary "本轮需求的摘要"
+bac --bac-file .bac-private/contribution.bac inspect --human --include-prompt --json \
+  > .bac-private/human-prompts.json
+```
+
+向私有账本自动写入时，可配置 `UserPromptSubmit` 命令 `bac --bac-file .bac-private/contribution.bac input hook --host claude-code`，Codex 使用 `--host codex`。现有配置可以保留旧参数 `--store-prompt`，它已没有开关作用。普通 `inspect` 展示摘要，带 `--include-prompt --json` 导出原文。账本和导出文件均包含可读原文。
+
+原文写在 `payload.prompt_text`，保留宿主交付的前后空白与换行。`input_provenance.prompt_text_hash` 是原文 UTF-8 字节的独立 SHA-256。已有的 `message_hash` 仍使用规范化文本。`bac verify` 核对两种摘要。`bac input import-log` 按日志格式识别输入块，保存对应的原始行，包括块内空行和换行符。命中敏感模式或加上原文后超过单条事件大小上限时，保留脱敏记录，事件和写入回执均标明原文缺失原因。敏感模式只能识别部分敏感文本。历史账本继续可读，重试时沿用原事件。含原文的新事件需升级 BAC 后验证。
+
+### 跨宿主显式接入
+
+`bac input harnesses --json` 列出内置的 17 个 CC Switch 宿主、BAC 使用的 `id`、对应的 `cc_switch_id` 和 BAC 提供的入口。Codex、Claude Code 有原生捕获，其他宿主可在能够启动本地进程时使用 Shell 或 stdio MCP。Shell 与 MCP 共用同一套入账逻辑。切换入口时沿用同一个 `host`、`session_id`、`message_index` 和消息文本，可以复用原事件。 [CC Switch v4.0.43 的宿主注册表](https://github.com/farion1231/cc-switch/blob/v4.0.43/src-tauri/src/app_config.rs#L489-L511)
+
+在 BAC 源码目录安装可选的 MCP 依赖。随后在需要记录的项目目录初始化账本，再导出配置。已有账本的项目可直接导出。
+
+```bash
+python -m pip install -e '.[mcp]'
+bac init --mode local
+bac input mcp-config --host gemini-cli
+```
+
+把导出的 `mcpServers` 条目加入 CC Switch 或宿主自己的本地 MCP 配置，只对目标宿主启用。Claude Desktop 可使用本地 MCP 配置。OpenCode 1.x 使用自己的 JSON 时，在 `mcp` 下配置本地服务器，`command` 数组依次填写导出条目的 `command` 和 `args`。只接受 HTTP MCP 的宿主需要改用可用的 Shell 入口。
+
+宿主收到可确认来源的人类输入并获准记录时，调用 `bac_record_human_input`，传入确切的 `message`、稳定的 `session_id` 和正整数 `message_index`，也可传入 AI 撰写的 `summary`。同一提交重试会返回原事件 hash。MCP 由调用方转交文本，协议本身看不到宿主输入框或对话历史，调用方也不应以 AI 概述替代原文。项目、账本与宿主 ID 由本地启动参数固定，工具调用只能追加输入和返回回执。
+
+私有账本可通过 `bac --bac-file .bac-private/contribution.bac input mcp-config --host gemini-cli` 导出专用配置。MCP 服务器通过本机标准输入输出运行，工具调用参数仍受宿主及其模型服务的日志策略约束。只有可信的调用方可提供原文。
+
+未来宿主可直接通过 `bac input record --host my-harness` 或 `bac input mcp-config --host my-harness` 接入。添加公开的 CC Switch 别名时更新宿主注册表。新增原生捕获时，为该宿主实现事件解析、响应格式和宿主配置，继续复用账本写入服务。 [宿主注册表](../src/bac/adapters/harnesses.py)
+
+回归测试覆盖全部 17 个宿主的配置导出。已在 Codex、Claude Code 验证原生捕获，在 Gemini CLI 0.71.1、OpenCode 1.19.6 验证本地 MCP 连接，并用标准 MCP 客户端验证写入和重试。其余宿主的实际界面加载仍待验证。
 
 ### 先理解目标，再记录摘要
 
@@ -491,7 +539,7 @@ bac input record --host codex --classification instruction \
 
 ### 先捕获，再追加理解
 
-宿主必须立即捕获时，先不传显式摘要。命令响应的 `input_event_hash` 标识这条人类输入；它与 `message_hash`、当前账本 `head_hash` 的用途不同。相同通道、宿主、会话、序号和消息的重试沿用原去重规则，返回原 `event_id` 和 `input_event_hash`，不会更新摘要，也不会因引用文件已被删除而重采集。不同理解需追加：
+宿主必须立即捕获时，先不传显式摘要。命令响应的 `input_event_hash` 标识这条人类输入。相同通道、宿主、会话、序号和消息的重试返回原 `event_id` 和 `input_event_hash`，保留首次写入的摘要及证据。调用方省略序号时，每次提交都会分配一个新序号。若要重试同一提交，使用首次返回的序号或预先分配稳定序号。不同理解需追加：
 
 ```bash
 bac record --event-type ai_generation --source-type ai \
@@ -681,7 +729,7 @@ anchor_hash = sha256(canonical_json({
 - `format`、`event_type`、`source_type`、`trust_level` 合法
 - `event_type` 与 `source_type` 的语义不冲突，例如 `ai_generation` 必须来自 `ai`，`human_approval` 必须来自 `human`
 - `human_approval.payload.approves_event_hash` 如存在，必须指向同一账本中的前序事件
-- 人类输入事件的 `payload.input_provenance` 格式、通道、消息 hash、`recorded_full_text` 和配套脱敏 evidence 结构合法
+- 人类输入事件的 `payload.input_provenance` 格式、通道、消息 hash、`recorded_full_text` 和配套脱敏 evidence 结构合法。保存原文时核对原文 hash 与规范化消息 hash。
 - 可选意图摘要的类型、撰写来源、长度，引用路径/hash/工具来源及 AI 理解补充的前序人类输入关联合法；不检查摘要是否理解正确
 - `created_at` 是 UTC 时间
 - `project` 字段结构合法
@@ -775,12 +823,11 @@ checkpoint：记录当前账本 head
 
 如果用户粘贴了日志、网页内容、AI 生成片段或第三方代码，`bac input record` 只表示“人类选择并提交了这些上下文”，不自动证明被粘贴材料由人类原创。
 
-不要把以下内容直接写进 `.bac`：
+共享 `.bac` 应排除以下内容。
 
 - 密钥、token、cookie、私钥
-- 完整私有 prompt
+- 私有 prompt 与不可公开的业务资料。含此类输入时使用私有账本。
 - 无关隐私数据
 - 大段源码全文
-- 不可公开的业务资料
 
-优先记录摘要、hash、路径、命令、退出码、diff 摘要和验证结论。这样既能保留审计价值，又能减少敏感信息泄露风险。
+文件改动与工具证据优先记录 hash、路径、命令、退出码、diff 摘要和验证结论。

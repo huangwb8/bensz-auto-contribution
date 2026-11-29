@@ -21,6 +21,8 @@
 
 **Bensz Auto Contribution（简称 BAC）** 是一个轻量命令行工具。它把这些上下文按发生顺序写进项目绑定的 `.bac` 文件：人类提出了什么、AI 生成或建议了什么、工具观察到了什么、文件实际变成了什么，以及人类何时审核或批准了结果。
 
+**跨宿主兼容。** 同一个项目切换 Codex、Claude Code、Gemini CLI、OpenCode 等工具时，可以继续写入同一份 `.bac`。内置目录覆盖 CC Switch 的 17 个宿主。Codex 和 Claude Code 支持原生自动捕获，其余宿主可按自身能力使用本地 MCP 或 Shell 显式接入。新增宿主也可直接使用自定义 ID。 [接入方式与验证范围](docs/bac-tutorial.md#跨宿主显式接入)
+
 可以把它理解成开发过程的“黑匣子”。它帮助团队在事后讲清楚过程、复核协作边界、发现记录被改动的痕迹；它不是作者裁判，也不替代机构或项目规则。
 
 ### 一分钟理解它的工作方式
@@ -45,7 +47,7 @@
 - **记录过程，不事后编故事。** 尽量在意图和证据产生时记录。
 - **批准不等于创作。** 人类接受 AI 代码时，保留 `ai_generation`，再追加独立的 `human_approval`。
 - **证据优先于声明。** 文件 hash、diff、命令退出码和测试结果，比未经核验的“已完成”更有用。
-- **默认保护隐私。** 人类输入默认只保存脱敏摘要和带域分离的 hash，不写入完整私有 prompt 或密钥。
+- **忠实保存输入。** BAC 保存原始 prompt 与独立的原文 hash，并对摘要和摘录脱敏。
 - **诚实描述安全性。** BAC 是 tamper-evident（篡改可发现），不是 tamper-proof（绝对防篡改）。有写权限的人仍可能重写本地文件，但这种重写更容易被验证器识别；可选的签名远程 receipt 能进一步检查尾部截断。
 - **人类始终在回路中。** 账本支持复核和争议重建，但不替代项目政策、机构规则或人的判断。
 
@@ -64,7 +66,7 @@
 ### 环境与安装
 
 - Python 3.10+
-- 运行时无第三方依赖
+- 核心 CLI 无第三方依赖，MCP 接入使用可选的 `mcp` 扩展
 
 ```bash
 python -m pip install bensz-auto-contribution
@@ -99,7 +101,17 @@ bac verify
 bac inspect
 ```
 
-对于 AI tool 集成，推荐在宿主收到用户消息的时刻调用 `bac input record`。它记录低敏的人类输入 provenance，而不是完整 prompt。`Prompts.md` 导入适合历史补录或交叉核验，但不应成为系统正确性的唯一来源。
+本仓库提供 Codex 和 Claude Code 的 `UserPromptSubmit` 项目钩子。Codex 首次使用时在 `/hooks` 中审阅并信任 BAC 钩子，也可捕获回合中的补充输入。Claude Code 从项目根目录启动时读取 `.claude/settings.json`。其他宿主可在收到用户消息时调用 `bac input record --host <宿主名>`。`Prompts.md` 导入适合历史补录或交叉核验。详见 [宿主接入与原文记录](docs/bac-tutorial.md#宿主自动捕获与原文记录)。
+
+使用本地 MCP 时，在项目根目录运行以下命令，将导出的 JSON 添加到宿主或 CC Switch 的 MCP 配置。
+
+```bash
+python -m pip install -e '.[mcp]'
+bac input harnesses --json
+bac input mcp-config --host gemini-cli
+```
+
+所有人类输入入口都必须保存原始 prompt，包括原生钩子、Shell、stdio MCP 和日志导入。用 `bac inspect --human --include-prompt --json` 导出原文。含私有内容的输入应写入私有账本。命中敏感模式或超出事件大小上限时，账本会记录原文缺失的原因。
 
 宿主应先阅读授权范围内的必要材料，提炼具体目标、采纳范围、关键约束和验收要求，通过 `--summary "..." --summary-source ai` 保存；人类自行提供的摘要使用 `human`。显式摘要支持 1–4000 字符，经脱敏保存，不静默截断。不传摘要时仍立即捕获输入，但标明“摘录，尚未提炼意图”。
 
@@ -107,7 +119,7 @@ bac inspect
 
 ```bash
 bac input record --message-file /tmp/user-message.txt --json
-# 使用响应中的 input_event_hash，重复输入重试也返回原值。
+# 使用响应中的 input_event_hash。以相同会话和消息序号重试时也返回原值。
 bac record --event-type ai_generation --source-type ai \
   --input-event-hash 'sha256:<原人类输入事件hash>' \
   --summary "人类要求修复报告全部阶段的并发丢失事件、证据版本漂移、错误缺少定位；自主选择方案并保留已有功能。"

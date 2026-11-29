@@ -9,7 +9,9 @@ from secrets import token_hex
 from typing import Any
 
 from bac import __version__
-from bac.core.hash_chain import attach_event_hash
+from bac.core.canonicalize import canonical_json
+from bac.core.container import MAX_MEMBER_UNCOMPRESSED_BYTES
+from bac.core.hash_chain import attach_event_hash, sha256_digest
 from bac.core.intent import MAX_INTENT_SUMMARY_LENGTH, validate_intent_metadata
 from bac.core.schema import (
     ATTRIBUTION_REPAIR_HINT,
@@ -27,7 +29,7 @@ from bac.service.evidence import (
     collect_project_context,
     human_input_event_type,
 )
-from bac.service.redaction import redact_data
+from bac.service.redaction import contains_sensitive_text, redact_data
 
 
 def utc_now() -> str:
@@ -156,6 +158,7 @@ def build_human_input_event(
     host: str | None = None,
     session_id: str | None = None,
     message_index: int | None = None,
+    turn_id: str | None = None,
     classification: str | None = None,
     source_path: str | None = None,
     start_line: int | None = None,
@@ -172,6 +175,7 @@ def build_human_input_event(
         host=host,
         session_id=session_id,
         message_index=message_index,
+        turn_id=turn_id,
         classification=classification,
         source_path=source_path,
         start_line=start_line,
@@ -181,7 +185,7 @@ def build_human_input_event(
     )
     provenance = payload["input_provenance"]
     event_type = human_input_event_type(provenance["classification"])
-    return build_record_event(
+    event = build_record_event(
         root=root,
         prev_event_hash=prev_event_hash,
         event_type=event_type,
@@ -193,6 +197,27 @@ def build_human_input_event(
         references=references,
         project_binding=project_binding,
     )
+    return attach_original_prompt(event, text)
+
+
+def attach_original_prompt(event: dict[str, Any], text: str) -> dict[str, Any]:
+    """Preserve the original text on a newly built human input event."""
+    payload = event["payload"]
+    provenance = payload["input_provenance"]
+    provenance.pop("prompt_omission_reason", None)
+    if contains_sensitive_text(text):
+        provenance["prompt_omission_reason"] = "sensitive_pattern"
+        return attach_event_hash(event)
+
+    payload["prompt_text"] = text
+    provenance["recorded_full_text"] = True
+    provenance["prompt_text_hash"] = sha256_digest(text.encode("utf-8"))
+    if len(canonical_json(event).encode("utf-8")) > MAX_MEMBER_UNCOMPRESSED_BYTES:
+        del payload["prompt_text"]
+        del provenance["prompt_text_hash"]
+        provenance["recorded_full_text"] = False
+        provenance["prompt_omission_reason"] = "event_size_limit"
+    return attach_event_hash(event)
 
 
 def build_event(
