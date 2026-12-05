@@ -22,7 +22,10 @@ bac('init'); bac('record', '--event-type', 'human_instruction', '--source-type',
 git('add', '.'); git('commit', '-m', 'Fixture');
 bac('record', '--event-type', 'ai_generation', '--source-type', 'ai', '--summary', 'Index fixture');
 git('add', 'docs/contribution.bac');
-bac('record', '--event-type', 'test_result', '--source-type', 'tool', '--summary', 'Working tree fixture');
+const originalPrompt = '  请检查工作区里的贡献记录。\r\n\r\n    保留换行，并把 <b>示例</b> 当作纯文本。  \r\n';
+const promptFile = path.join(output, 'prompt.txt');
+await writeFile(promptFile, originalPrompt);
+bac('input', 'record', '--host', 'codex', '--message-file', promptFile, '--summary', 'Working tree fixture', '--summary-source', 'ai');
 const server = net.createServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const port = server.address().port;
@@ -120,8 +123,21 @@ try {
   await working.locator('#validation').filter({ hasText: /Verification passed|Verification warnings/ }).waitFor();
   await working.locator('#timeline-tab').click();
   if (await working.locator('.event-row').count() !== 4) throw new Error('Full timeline must remain available.');
+  async function assertOriginalPrompt(frame) {
+    const prompt = frame.locator('#detail pre.original-prompt');
+    await prompt.waitFor();
+    if (await prompt.textContent() !== originalPrompt) throw new Error('The original prompt must preserve exact text and whitespace.');
+    if (await prompt.locator('b').count()) throw new Error('Prompt markup must be displayed as text.');
+  }
+  await working.locator('.event-row').filter({ hasText: 'Working tree fixture' }).click();
+  await assertOriginalPrompt(working);
+  await working.locator('.event-row').filter({ hasText: 'HEAD fixture' }).click();
+  await working.getByText('This event has no stored original prompt.', { exact: true }).waitFor();
   await working.locator('#changes-tab').click();
   await assertChanges(working, 1, 'Index → Working tree');
+  await working.locator('.event-row[data-source="human"][data-change="added"]').click();
+  await working.locator('#detail h2').filter({ hasText: 'Working tree fixture' }).waitFor();
+  await assertOriginalPrompt(working);
   await page.screenshot({ path: path.join(output, 'after-changes-only.jpg'), type: 'jpeg', quality: 85 });
   await writeFile(path.join(output, 'scm-done'), 'done');
   await waitFile('staged-ready');

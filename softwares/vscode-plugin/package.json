@@ -2,7 +2,7 @@
   "name": "bac-viewer",
   "displayName": "BAC Contribution Ledger",
   "description": "Explore BAC contribution timelines, Git ledger changes and related code diffs.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "bensz",
   "license": "MIT",
   "engines": {
@@ -149,7 +149,7 @@
   },
   "overrides": {
     "@vscode/vsce": {
-      "minimatch": "^11.0.1"
+      "minimatch": "^11.0.8"
     }
   }
 }

@@ -110,6 +110,23 @@
     head.append(node('span', 'badge', names[event.source_type]), node('span', '', eventNames[event.event_type] || event.event_type), node('span', '', date(event.created_at)));
     if (change) head.append(node('span', 'badge', kinds[change.kind]));
     $('detail').append(head, node('h2', '', str(event.payload.summary) || t('No summary provided')));
+    if (event.source_type === 'human') {
+      const title = node('h3', '', t('Original prompt'));
+      title.id = 'original-prompt-title';
+      const { prompt_text: prompt, input_provenance: provenance } = event.payload;
+      $('detail').append(title);
+      if (typeof prompt === 'string') {
+        const original = node('pre', 'original-prompt', prompt);
+        original.tabIndex = 0;
+        original.setAttribute('aria-labelledby', title.id);
+        $('detail').append(original);
+      } else {
+        let message = 'This event has no stored original prompt.';
+        if (provenance?.prompt_omission_reason === 'sensitive_pattern') message = 'The prompt matched a sensitive pattern and was omitted.';
+        if (provenance?.prompt_omission_reason === 'event_size_limit') message = 'The prompt exceeded the event size limit and was omitted.';
+        $('detail').append(node('p', 'note', t(message)));
+      }
+    }
     const meta = node('dl', 'metadata');
     for (const [label, value] of [[t('Declared actor'), event.actor.declared_name || event.actor.name || event.actor.actor_id || t('Not declared')], [t('Trust claim'), event.trust_level], [t('Git commit'), event.project.git_commit || t('None')], [t('Event ID'), event.event_id], [t('Event hash'), event.event_hash]]) {
       meta.append(node('dt', '', label), node('dd', label === t('Declared actor') ? '' : 'mono', str(value)));

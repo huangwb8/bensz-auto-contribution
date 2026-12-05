@@ -17,6 +17,7 @@ The extension name, command palette entries and setting descriptions use English
 - Open `.bac` from Explorer to view the contribution timeline. Filter by Human, AI, Tool or System, and search summaries, event types and related files.
 - Click a tracked `.bac` change in **Source Control** to open a single Git preview. The preview shows both version labels and all changed events, including records removed from the baseline.
 - Select an event to inspect its source, timestamp, trust claim, Git commit, file hashes, command evidence and raw JSON.
+- Select a human event in the timeline or a Git comparison to read its **Original prompt**, including whitespace and line breaks. If no original was stored, the detail shows the reason when available.
 - Switch to **Git changes**, select **HEAD → Working tree**, **HEAD → Index** or **Index → Working tree**, then click **Compare ledger**.
 - Comparisons show added, modified, removed and reordered events, plus manifest and project binding changes. Select a change to open a native event JSON diff.
 - Related files support file navigation and native code diffs for **HEAD → Working tree**, **HEAD → Index** and **Recorded commit → Working tree**.

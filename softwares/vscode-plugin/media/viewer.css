@@ -14,7 +14,7 @@ body { margin: 0; color: var(--fg); background: var(--bg); font: 13px/1.55 var(-
 button, input, select { font: inherit; }
 button { cursor: pointer; border: 1px solid var(--line); background: transparent; color: var(--fg); padding: 6px 12px; border-radius: 4px; }
 button:hover { background: var(--hover); }
-button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--vscode-focusBorder, #649ee8); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, .original-prompt:focus-visible { outline: 2px solid var(--vscode-focusBorder, #649ee8); outline-offset: 2px; }
 button:disabled { opacity: .45; cursor: default; }
 .primary { background: var(--vscode-button-background, #2b669d); color: var(--vscode-button-foreground, #fff); border-color: transparent; }
 .primary:hover { background: var(--vscode-button-hoverBackground, #357ab4); }
@@ -81,6 +81,7 @@ dt { color: var(--muted); } dd { margin: 0; }
 .file-actions button { font-size: 11px; padding: 3px 8px; }
 .note { color: var(--muted); font-size: 12px; }
 pre { background: var(--surface); padding: 12px 14px; border: 1px solid var(--line); border-radius: 4px; overflow: auto; max-height: 380px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.original-prompt { max-height: 16rem; white-space: break-spaces; }
 .detail details { margin-top: 24px; }
 .empty { padding: 70px 15px; color: var(--muted); max-width: 420px; }
 .empty-mark { color: var(--line); font: 800 52px/1 var(--vscode-editor-font-family, monospace); letter-spacing: -.08em; }
