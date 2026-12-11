@@ -14,6 +14,10 @@ export function runFile(command: string, args: string[], cwd: string, maxBuffer 
 }
 
 export interface GitResource { path: string; ref: string }
+export function isCommitRef(ref: string | undefined): ref is string {
+  return ref !== undefined && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(ref);
+}
+
 export function parseGitResource(query: string, uriPath: string): GitResource {
   let value: unknown;
   try { value = JSON.parse(query); } catch { throw new Error(t('Invalid Git ledger URI.')); }

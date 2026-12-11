@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { access, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { compareLedgers, digest, isObject, Ledger, LedgerComparison, MAX_BAC_BYTES, readLedger, BacEvent } from './ledger';
 import { inside, safeProjectPath } from './paths';
-import { runFile, readBlob, parseGitResource, gitRef } from './git';
+import { runFile, readBlob, parseGitResource, gitRef, isCommitRef } from './git';
 export { runFile } from './git';
 
 const VIEW = 'bac.viewer';
@@ -189,9 +189,16 @@ export class Viewer implements vscode.CustomReadonlyEditorProvider {
       if (current.peer) continue;
       const group = visible.filter(s => s.panel.viewColumn === current.panel.viewColumn);
       if (group.length !== 2) continue;
+      const tab = vscode.window.tabGroups.all.find(g => g.viewColumn === current.panel.viewColumn)?.activeTab;
       const target = group.find(s => s.uri.scheme === 'file') ?? group.find(s => s.source?.originalRef === '');
+      if (!target) {
+        if (current === group[0] && tab && tab.input === undefined && !tab.isDirty && !this.replacingTabs.has(tab)) {
+          void this.replaceHistoryTab(tab, current, group[1]);
+        }
+        continue;
+      }
       const baseline = group.find(s => s !== target);
-      if (!target || !baseline || !baseline.source?.root) continue;
+      if (!baseline?.source?.root) continue;
       const scm = target.uri.scheme === 'file' ? baseline.source.originalRef === '~'
         : baseline.source.originalRef === 'HEAD';
       if (!scm) continue;
@@ -201,13 +208,7 @@ export class Viewer implements vscode.CustomReadonlyEditorProvider {
           !baseline.source.repository?.state.indexChanges.some(change => change.uri.fsPath === targetPath && change.originalUri?.fsPath === baselinePath))) continue;
       // Different paths are legitimate for SCM renames. Both sides still pass
       // normal project/path validation and keep their own verification snapshots.
-      baseline.peer = target; baseline.side = 'before';
-      target.peer = baseline; target.side = 'after';
-      for (const session of group) {
-        session.watchSource?.();
-        void this.refresh(session).catch(error => this.error(session, error));
-      }
-      const tab = vscode.window.tabGroups.all.find(group => group.viewColumn === target.panel.viewColumn)?.activeTab;
+      this.pairViews(baseline, target);
       // VS Code's stable Tab API has no custom diff input. An opaque active
       // tab and both visible BAC panels in its group identify the fallback diff.
       if (tab && tab.input === undefined && !tab.isDirty && !this.replacingTabs.has(tab)) {
@@ -217,6 +218,39 @@ export class Viewer implements vscode.CustomReadonlyEditorProvider {
           this.replacingTabs.delete(tab);
         });
       }
+    }
+  }
+
+  private pairViews(baseline: Session, target: Session): void {
+    baseline.peer = target; baseline.side = 'before';
+    target.peer = baseline; target.side = 'after';
+    for (const session of [baseline, target]) {
+      session.watchSource?.();
+      void this.refresh(session).catch(error => this.error(session, error));
+    }
+  }
+
+  private async replaceHistoryTab(tab: vscode.Tab, first: Session, second: Session): Promise<void> {
+    const root = first.source?.root;
+    const a = first.source?.originalRef;
+    const b = second.source?.originalRef;
+    if (!vscode.workspace.isTrusted || !root || root !== second.source?.root ||
+        !isCommitRef(a) || !isCommitRef(b) || a === b) return;
+    this.replacingTabs.add(tab);
+    try {
+      // The Graph compares a parent (or a common ancestor) with a commit. The
+      // stable tab API does not expose the original and modified custom inputs.
+      const base = (await runFile('git', ['merge-base', a, b], root, 1024)).toString('utf8').trim();
+      if (base !== a && base !== b) return;
+      if (tab.group.activeTab !== tab || tab.isDirty || [first, second].some(s => s.closed || !s.panel.visible || s.panel.viewColumn !== tab.group.viewColumn)) {
+        this.replacingTabs.delete(tab);
+        return;
+      }
+      const [baseline, target] = base === a ? [first, second] : [second, first];
+      this.pairViews(baseline, target);
+      await this.replaceScmTab(tab, baseline.uri, target.uri);
+    } catch {
+      // Keep the original editors if the ancestry is unavailable or the host cannot replace the tab.
     }
   }
 
@@ -243,8 +277,11 @@ export class Viewer implements vscode.CustomReadonlyEditorProvider {
     const before = parseGitResource(baseline.query, baseline.fsPath);
     if (target.scheme === 'file' && !target.authority && !target.query && !target.fragment &&
         /\.bac$/i.test(target.path) && before.ref === '~') return { baseline, target };
-    if (target.scheme === 'git' && !target.authority && !target.fragment && before.ref === 'HEAD' &&
-        parseGitResource(target.query, target.fsPath).ref === '') return { baseline, target };
+    if (target.scheme === 'git' && !target.authority && !target.fragment) {
+      const after = parseGitResource(target.query, target.fsPath);
+      if ((before.ref === 'HEAD' && after.ref === '') ||
+          (isCommitRef(before.ref) && isCommitRef(after.ref) && before.ref !== after.ref)) return { baseline, target };
+    }
     throw invalid();
   }
 

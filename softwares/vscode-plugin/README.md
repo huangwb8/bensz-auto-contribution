@@ -15,7 +15,7 @@ The extension name, command palette entries and setting descriptions use English
 ## Usage
 
 - Open `.bac` from Explorer to view the contribution timeline. Filter by Human, AI, Tool or System, and search summaries, event types and related files.
-- Click a tracked `.bac` change in **Source Control** to open a single Git preview. The preview shows both version labels and all changed events, including records removed from the baseline.
+- Click a tracked `.bac` change in **Source Control**, or a `.bac` change under a commit in **Source Control Graph**, to open a single Git preview. The preview shows both version labels and all changed events, including records removed from the baseline.
 - Select an event to inspect its source, timestamp, trust claim, Git commit, file hashes, command evidence and raw JSON.
 - Select a human event in the timeline or a Git comparison to read its **Original prompt**, including whitespace and line breaks. If no original was stored, the detail shows the reason when available.
 - Switch to **Git changes**, select **HEAD → Working tree**, **HEAD → Index** or **Index → Working tree**, then click **Compare ledger**.
@@ -37,9 +37,9 @@ Git ledgers are read as bounded raw blobs with `git cat-file`. The viewer bypass
 
 ## Changes first in Source Control
 
-Tracked ledger changes and staged changes open with a single list of added, removed, modified and reordered events. The preview counts hidden shared history, and source filters apply to the change list. Select **Contribution timeline** to read the full target version or **Open baseline ledger** to read and verify the baseline separately. The preview refreshes when Git or ledger content changes.
+Working tree, staged and historical ledger comparisons open with a single list of added, removed, modified and reordered events. The preview counts hidden shared history, and source filters apply to the change list. Select **Contribution timeline** to read the full target version or **Open baseline ledger** to read and verify the baseline separately. Historical previews keep both commits pinned even if HEAD or the working tree changes.
 
-The extension identifies the built-in Git `~`/worktree and HEAD/index combinations within one editor group using stable VS Code APIs. Standalone versions and single-sided additions and deletions use the ledger reader. Use **Git changes** there to choose an explicit comparison range.
+The extension identifies the built-in Git `~`/worktree and HEAD/index combinations within one editor group using stable VS Code APIs. For historical comparisons, it uses Git ancestry to identify the baseline. Standalone versions, single-sided additions and deletions, and pairs without a clear ancestor retain their ledger readers.
 
 ## Installation
 

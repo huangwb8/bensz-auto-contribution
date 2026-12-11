@@ -18,13 +18,21 @@ function git(...args) { return execFileSync('git', args, { cwd: root }); }
 function bac(...args) { return execFileSync('bac', ['--root', root, ...args], { cwd: root }); }
 git('init'); git('config', 'user.name', 'BAC Test'); git('config', 'user.email', 'test@example.invalid');
 await writeFile(path.join(root, 'src/main.ts'), 'export const value = 1;\n');
-bac('init'); bac('record', '--event-type', 'human_instruction', '--source-type', 'human', '--summary', 'HEAD fixture', '--path', 'src/main.ts');
-git('add', '.'); git('commit', '-m', 'Fixture');
-bac('record', '--event-type', 'ai_generation', '--source-type', 'ai', '--summary', 'Index fixture');
-git('add', 'docs/contribution.bac');
 const originalPrompt = '  请检查工作区里的贡献记录。\r\n\r\n    保留换行，并把 <b>示例</b> 当作纯文本。  \r\n';
 const promptFile = path.join(output, 'prompt.txt');
 await writeFile(promptFile, originalPrompt);
+const historyFile = 'docs/history.bac';
+bac('init'); bac('record', '--event-type', 'human_instruction', '--source-type', 'human', '--summary', 'HEAD fixture', '--path', 'src/main.ts');
+bac('--bac-file', historyFile, 'init');
+git('add', '.'); git('commit', '-m', 'Fixture');
+const historyBase = git('rev-parse', 'HEAD').toString().trim().slice(0, 8);
+bac('--bac-file', historyFile, 'input', 'record', '--host', 'codex', '--message-file', promptFile, '--summary', 'Historical prompt fixture');
+git('add', historyFile); git('commit', '-m', 'BAC history fixture');
+const historyTarget = git('rev-parse', 'HEAD').toString().trim().slice(0, 8);
+bac('--bac-file', historyFile, 'record', '--event-type', 'ai_generation', '--source-type', 'ai', '--summary', 'Later history event');
+git('add', historyFile); git('commit', '-m', 'Later history fixture');
+bac('record', '--event-type', 'ai_generation', '--source-type', 'ai', '--summary', 'Index fixture');
+git('add', 'docs/contribution.bac');
 bac('input', 'record', '--host', 'codex', '--message-file', promptFile, '--summary', 'Working tree fixture', '--summary-source', 'ai');
 const server = net.createServer();
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -66,9 +74,6 @@ try {
   await page.setViewportSize({ width: 1600, height: 1000 });
   await page.waitForTimeout(1200);
   await page.screenshot({ path: path.join(output, 'before-scm.jpg'), type: 'jpeg', quality: 85 });
-  // Click the real Source Control resource row, as a user would.
-  const resources = page.locator('.scm-view .monaco-list-row').filter({ hasText: 'contribution.bac' });
-  await resources.last().click();
   async function viewerFrames() {
     const result = [];
     for (const frame of page.frames()) {
@@ -115,6 +120,29 @@ try {
     if (count !== expected) throw new Error(`Expected ${expected} changes, got ${count}`);
     await frame.locator('#compare-summary').filter({ hasText: range }).filter({ hasText: /unchanged events hidden/ }).waitFor();
   }
+  // The native SCM Graph is available in newer VS Code versions. Expand the
+  // real commit row and click its .bac child instead of synthesizing a diff.
+  const graph = page.locator('.scm-history-view');
+  const realGraphClick = (await graph.count()) > 0;
+  if (realGraphClick) {
+    const commit = graph.locator('.monaco-list-row').filter({ hasText: 'BAC history fixture' });
+    await commit.click();
+    const historyChange = graph.locator('.monaco-list-row').filter({ hasText: 'history.bac' });
+    if (!await historyChange.count()) await commit.press('ArrowRight');
+    await historyChange.click({ timeout: 8000 });
+    const [history] = await assertViews([2], false, true);
+    await assertChanges(history, 1, `Commit ${historyBase} → Commit ${historyTarget}`);
+    await history.locator('.event-row[data-source="human"][data-change="added"]').click();
+    await assertOriginalPrompt(history);
+    await page.screenshot({ path: path.join(output, 'after-history-diff.jpg'), type: 'jpeg', quality: 85 });
+    await verify(history);
+    await history.locator('#open-baseline').click();
+    const [historicalBaseline] = await assertViews([1]);
+    await verify(historicalBaseline);
+  }
+  // Click the real Source Control resource row, as a user would.
+  const resources = page.locator('.scm-view:not(.scm-history-view) .monaco-list-row').filter({ hasText: 'contribution.bac' });
+  await resources.last().click();
   const [clicked] = await assertViews([4], false, true);
   await assertChanges(clicked, 1, 'Index → Working tree');
   await writeFile(path.join(output, 'click-done'), 'done');
@@ -226,7 +254,7 @@ try {
   }
   await waitFile('all-done');
   await running;
-  await writeFile(path.join(output, 'scm-ui-result.json'), JSON.stringify({ status: 'pass', realWorkingTreeClick: true, realIndexClick: true, singlePane: true, removedEvent: true, verificationOfBothVersions: true, sourceFilters: true, localizedSources: true, narrow: true, themes: true, mutableRefresh: true, addedDeletedRenamed: true, absentAndErrorUI: true }));
+  await writeFile(path.join(output, 'scm-ui-result.json'), JSON.stringify({ status: 'pass', realWorkingTreeClick: true, realIndexClick: true, realGraphClick, singlePane: true, removedEvent: true, verificationOfBothVersions: true, sourceFilters: true, localizedSources: true, narrow: true, themes: true, mutableRefresh: true, addedDeletedRenamed: true, absentAndErrorUI: true }));
   console.log(`SCM UI tests passed. Screenshots: ${output}`);
 } catch (error) {
   if (page) await page.screenshot({ path: path.join(output, 'failure.jpg'), type: 'jpeg', quality: 85 }).catch(() => {});
