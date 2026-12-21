@@ -10,7 +10,7 @@ cd /docker/bensz-auto-contribution; docker-compose pull; docker-compose down; do
 
 ```
 github项目：huangwb8/bensz-auto-contribution
-repo-version=1.4.2
+repo-version=1.4.3
 vscode-version=0.1.6
 请：
  - git-commit skill保存变更; 仅用1个commit； 新增 tag 为 v{repo-version}，并且该commit信息要提到更新版本,并且体现的是这个版本与上一个版本之间的所有变化；
@@ -34,6 +34,10 @@ vscode-version=0.1.6
 ```
 
 # 日常
+
+---
+
+基于 docs/plans/2026-12-21-bac-source-input-capture.md 优化源代码。计划里的所有阶段的问题（p0-p2级）都要解决。如果工作时有疑问，或者有更好的方案，自己选个最优方案优化，不要问我。不要破坏其它已经存在的功能。要保证最终成品能正常、稳定、高效地工作。
 
 ---
 

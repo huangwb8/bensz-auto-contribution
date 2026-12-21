@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from bac.core.intent import input_capture_status
 from bac.service.evidence import collect_intent_references
 from bac.service.event_builder import attach_original_prompt, build_human_input_event
 from bac.service.redaction import redact_data
@@ -25,6 +26,7 @@ def append_human_input(
     summary: str | None = None,
     summary_source: str | None = None,
     references: list[dict[str, Any]] | None = None,
+    entrypoint: str = "input_record",
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Append a submission and return its receipt with the pre-append ledger snapshot."""
     with locked_bac_file(bac_path):
@@ -58,6 +60,7 @@ def append_human_input(
             classification=classification,
             summary=summary,
             summary_source=summary_source,
+            entrypoint=entrypoint,
         )
         existing = find_human_input_event(events, human_input_idempotency_key(draft))
         if existing:
@@ -86,7 +89,11 @@ def _input_receipt(event: dict[str, Any], head_hash: str, *, recorded: bool) -> 
         "message_hash": provenance["message_hash"],
         "message_index": provenance.get("message_index"),
         "recorded_full_text": provenance["recorded_full_text"],
+        "capture_status": _capture_status(event),
     }
+    capture = event.get("payload", {}).get("input_capture")
+    if isinstance(capture, dict) and isinstance(capture.get("entrypoint"), str):
+        receipt["capture_entrypoint"] = capture["entrypoint"]
     if recorded:
         receipt["redactions"] = event["redactions"]
     if "prompt_omission_reason" in provenance:
@@ -131,3 +138,7 @@ def _input_provenance(event: dict[str, Any]) -> dict[str, Any] | None:
         return None
     provenance = payload.get("input_provenance")
     return provenance if isinstance(provenance, dict) else None
+
+
+def _capture_status(event: dict[str, Any]) -> str:
+    return input_capture_status(event) or "legacy_without_text"

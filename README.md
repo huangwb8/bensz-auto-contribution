@@ -103,6 +103,8 @@ bac inspect
 
 This checkout includes `UserPromptSubmit` hooks for Codex and Claude Code. Codex captures initial messages and mid-turn steering after you trust the hook in `/hooks`. Start Claude Code at the project root to load `.claude/settings.json`. Other hosts can call `bac input record --host <host-name>` when a user message arrives. A `Prompts.md` import provides supplementary evidence for historical inputs. See [host capture and original prompts](docs/bac-tutorial.md#宿主自动捕获与原文记录).
 
+Run `bac input doctor --json` before an AI session to inspect the ledger, project-local hooks, latest captured input and summary-only gaps. Native hooks return a structured `captured=false` response when the ledger is missing. Add `--required` to make that hook failure block the host. Use `bac input backfill --source-file Prompts.md --event-hash <event-hash>` to append original text for a historical summary-only instruction without rewriting history.
+
 For local MCP, run these commands at the project root and add the exported JSON to the host or CC Switch MCP settings.
 
 ```bash

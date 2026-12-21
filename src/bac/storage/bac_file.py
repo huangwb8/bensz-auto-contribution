@@ -172,13 +172,10 @@ def _append_event_unlocked(
         raise ValueError(f"BAC file contains no events: {path}")
     current_hash = events[-1].get("event_hash")
     payload = event.get("payload")
-    metadata = payload.get("intent_summary") if isinstance(payload, dict) else None
-    previous = None
-    if isinstance(metadata, dict) and "input_event_hash" in metadata:
-        previous = {
-            item["event_hash"]: item for item in events
-            if isinstance(item, dict) and is_sha256(item.get("event_hash"))
-        }
+    previous = {
+        item["event_hash"]: item for item in events
+        if isinstance(item, dict) and is_sha256(item.get("event_hash"))
+    }
     intent_errors = validate_intent_metadata(event, previous)
     if intent_errors:
         raise ValueError("; ".join(intent_errors))

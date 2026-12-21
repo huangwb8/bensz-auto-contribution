@@ -18,7 +18,13 @@ from bac.core.container import (
     event_sequence,
 )
 from bac.core.hash_chain import compute_event_hash, is_sha256
-from bac.core.intent import HUMAN_INPUT_FORMAT, is_human_input_event, validate_intent_metadata
+from bac.core.intent import (
+    HUMAN_INPUT_FORMAT,
+    INPUT_CAPTURE_STATUSES,
+    input_capture_status,
+    is_human_input_event,
+    validate_intent_metadata,
+)
 from bac.core.schema import FORMAT_VERSION, parse_created_at, validate_event_schema, validate_event_source_policy
 
 HUMAN_INPUT_EVIDENCE_TYPES = {"human_input_message", "prompt_log_block"}
@@ -34,6 +40,15 @@ class VerificationReport:
     signature_status: str = "unsigned"
     anchor_status: str = "not_anchored"
     anchored_head_hashes: list[str] = field(default_factory=list)
+    input_capture: dict[str, Any] = field(default_factory=lambda: {
+        "human_input_events": 0,
+        "full_text": 0,
+        "omitted_sensitive": 0,
+        "omitted_size": 0,
+        "legacy_without_text": 0,
+        "manual_summary": 0,
+        "capture_gap_count": 0,
+    })
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
@@ -45,6 +60,7 @@ class VerificationReport:
             "signature_status": self.signature_status,
             "anchor_status": self.anchor_status,
             "anchored_head_hashes": self.anchored_head_hashes,
+            "input_capture": self.input_capture,
             "warnings": self.warnings,
             "errors": self.errors,
         }
@@ -115,6 +131,9 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
     previous_events: dict[str, dict[str, Any]] = {}
     has_ai_activity = False
     has_human_input_provenance = False
+    capture_counts = {status: 0 for status in INPUT_CAPTURE_STATUSES}
+    capture_total = 0
+    capture_gap_events: list[tuple[str, str]] = []
 
     if not events:
         return VerificationReport(status="fail", errors=["BAC file contains no events"])
@@ -138,6 +157,14 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
         errors.extend(f"event {event_id}: {error}" for error in validate_intent_metadata(event, previous_events))
         if _validate_human_input_provenance(event, errors):
             has_human_input_provenance = True
+        capture_status = input_capture_status(event)
+        if capture_status is not None and event.get("source_type") == "human":
+            capture_total += 1
+            capture_counts[capture_status] += 1
+            capture = event.get("payload", {}).get("input_capture") if isinstance(event.get("payload"), dict) else None
+            auto_legacy = isinstance(capture, dict) and capture.get("reason") == "legacy_manual_record"
+            if capture_status in {"legacy_without_text", "manual_summary"} and not auto_legacy:
+                capture_gap_events.append((str(event_id), capture_status))
         if _is_ai_activity(event):
             has_ai_activity = True
         _append_semantic_warnings(event, warnings)
@@ -232,6 +259,15 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
 
     if checkpoint_count == 0:
         warnings.append("no checkpoint event found; tail truncation is not anchored")
+    if len(capture_gap_events) == 1:
+        event_id, capture_status = capture_gap_events[0]
+        warnings.append(
+            f"event {event_id}: human input capture gap ({capture_status}); original prompt is unavailable"
+        )
+    elif capture_gap_events:
+        warnings.append(
+            f"{len(capture_gap_events)} human input capture gaps found; inspect input_capture statistics and human events for details"
+        )
     if has_ai_activity and not has_human_input_provenance:
         warnings.append("ledger has AI activity but no human input provenance; human contributions may be underrecorded")
     if require_anchor and anchor_status != "receipt_valid":
@@ -244,6 +280,11 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
         signature_status=signature_status,
         anchor_status=anchor_status,
         anchored_head_hashes=anchored_head_hashes,
+        input_capture={
+            "human_input_events": capture_total,
+            **capture_counts,
+            "capture_gap_count": capture_counts["legacy_without_text"] + capture_counts["manual_summary"],
+        },
         warnings=warnings,
         errors=errors,
     )

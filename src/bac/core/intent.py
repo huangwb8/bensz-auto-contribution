@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -13,6 +14,13 @@ SUMMARY_AUTHORS = {"ai_interpretation": "ai", "human_summary": "human", "excerpt
 HUMAN_INPUT_TYPES = {"human_instruction", "human_review", "human_approval"}
 FORBIDDEN_INPUT_TEXT_KEYS = {"full_text", "raw_text", "message", "prompt_text"}
 PROMPT_OMISSION_REASONS = {"sensitive_pattern", "event_size_limit"}
+INPUT_CAPTURE_STATUSES = {
+    "full_text",
+    "omitted_sensitive",
+    "omitted_size",
+    "legacy_without_text",
+    "manual_summary",
+}
 
 
 def normalize_human_input_message(text: str) -> str:
@@ -34,6 +42,34 @@ def is_human_input_event(event: dict[str, Any]) -> bool:
     )
 
 
+def input_capture_status(event: dict[str, Any]) -> str | None:
+    """Return the stable capture status for an event without exposing prompt text."""
+    payload = event.get("payload")
+    if not isinstance(payload, dict):
+        return None
+    capture = payload.get("input_capture")
+    provenance = payload.get("input_provenance")
+    if not isinstance(provenance, dict):
+        if isinstance(capture, dict) and capture.get("status") in {"legacy_without_text", "manual_summary"}:
+            return capture["status"]
+        return "legacy_without_text" if event.get("event_type") == "human_instruction" else None
+    if provenance.get("recorded_full_text") is True:
+        return "full_text"
+    reason = provenance.get("prompt_omission_reason")
+    if reason == "sensitive_pattern":
+        return "omitted_sensitive"
+    if reason == "event_size_limit":
+        return "omitted_size"
+    if (
+        isinstance(capture, dict)
+        and capture.get("status") == "manual_summary"
+        and provenance.get("recorded_full_text") is False
+        and reason is None
+    ):
+        return "manual_summary"
+    return "legacy_without_text"
+
+
 def validate_intent_metadata(
     event: dict[str, Any],
     previous: dict[str, dict[str, Any]] | None = None,
@@ -49,7 +85,9 @@ def validate_intent_metadata(
         if isinstance(item, dict) and item.get("type") == "intent_reference"
     ] if isinstance(evidence, list) else []
     provenance = payload.get("input_provenance")
+    _validate_input_capture(event, payload, provenance, errors)
     _validate_prompt_storage(event, payload, provenance, errors)
+    _validate_backfill(event, payload, previous, errors)
     if "intent_summary" in payload or isinstance(provenance, dict):
         _check_private_text_keys(payload, "payload", errors)
         _check_private_text_keys(event.get("evidence", []), "evidence", errors)
@@ -135,6 +173,93 @@ def _validate_prompt_storage(event: dict[str, Any], payload: dict[str, Any], pro
         errors.append("input_provenance.prompt_text_hash must match the exact prompt text")
     if provenance.get("message_hash") != human_input_message_hash(text):
         errors.append("input_provenance.message_hash must match the normalized prompt text")
+
+
+def _validate_input_capture(
+    event: dict[str, Any], payload: dict[str, Any], provenance: Any, errors: list[str]
+) -> None:
+    capture = payload.get("input_capture")
+    if capture is None:
+        return
+    if not isinstance(capture, dict):
+        errors.append("payload.input_capture must be an object")
+        return
+    status = capture.get("status")
+    if status not in INPUT_CAPTURE_STATUSES:
+        errors.append("payload.input_capture.status must be one of " + ", ".join(sorted(INPUT_CAPTURE_STATUSES)))
+        return
+    if event.get("source_type") != "human" or event.get("event_type") not in HUMAN_INPUT_TYPES:
+        errors.append("payload.input_capture requires a human input event")
+    entrypoint = capture.get("entrypoint")
+    if not isinstance(entrypoint, str) or not entrypoint.strip():
+        errors.append("payload.input_capture.entrypoint must be a non-empty string")
+    diagnosed_at = capture.get("diagnosed_at")
+    if diagnosed_at is not None:
+        if not isinstance(diagnosed_at, str):
+            errors.append("payload.input_capture.diagnosed_at must be an ISO-8601 timestamp")
+        else:
+            try:
+                datetime.fromisoformat(diagnosed_at.removesuffix("Z") + "+00:00")
+            except ValueError:
+                errors.append("payload.input_capture.diagnosed_at must be an ISO-8601 timestamp")
+    if not isinstance(provenance, dict):
+        if status not in {"legacy_without_text", "manual_summary"}:
+            errors.append("payload.input_capture status requires input_provenance")
+        return
+    recorded = provenance.get("recorded_full_text")
+    reason = provenance.get("prompt_omission_reason")
+    expected = {
+        "full_text": recorded is True and reason is None,
+        "omitted_sensitive": recorded is False and reason == "sensitive_pattern",
+        "omitted_size": recorded is False and reason == "event_size_limit",
+        "legacy_without_text": recorded is False and reason is None,
+        "manual_summary": recorded is False and reason is None,
+    }[status]
+    # Events written before capture_status was introduced may retain a stale
+    # status after an operator removes the original prompt during migration.
+    if status == "full_text" and recorded is False and reason is None and "prompt_text" not in payload:
+        return
+    if not expected:
+        errors.append("payload.input_capture.status does not match input provenance")
+
+
+def _validate_backfill(
+    event: dict[str, Any], payload: dict[str, Any], previous: dict[str, dict[str, Any]] | None,
+    errors: list[str],
+) -> None:
+    metadata = payload.get("backfill")
+    if metadata is None:
+        return
+    if not isinstance(metadata, dict):
+        errors.append("payload.backfill must be an object")
+        return
+    if not is_human_input_event(event):
+        errors.append("payload.backfill requires a human input event")
+    previous_hash = metadata.get("previous_event_hash")
+    if not is_sha256(previous_hash):
+        errors.append("payload.backfill.previous_event_hash must be sha256:<hex>")
+    elif previous is not None:
+        target = previous.get(previous_hash)
+        if not target or target.get("source_type") != "human" or target.get("event_type") != "human_instruction":
+            errors.append("payload.backfill.previous_event_hash must reference a previous human_instruction event")
+    source_path = metadata.get("source_path")
+    if (
+        not isinstance(source_path, str) or not source_path or "\\" in source_path
+        or PurePosixPath(source_path).is_absolute() or ".." in PurePosixPath(source_path).parts
+    ):
+        errors.append("payload.backfill.source_path must be a relative project path")
+    start_line = metadata.get("start_line")
+    end_line = metadata.get("end_line")
+    if type(start_line) is not int or start_line < 1 or type(end_line) is not int or end_line < start_line:
+        errors.append("payload.backfill.start_line/end_line must be positive and ordered")
+    recorded_at = metadata.get("recorded_at")
+    if not isinstance(recorded_at, str):
+        errors.append("payload.backfill.recorded_at must be an ISO-8601 timestamp")
+    else:
+        try:
+            datetime.fromisoformat(recorded_at.removesuffix("Z") + "+00:00")
+        except ValueError:
+            errors.append("payload.backfill.recorded_at must be an ISO-8601 timestamp")
 
 
 def _check_private_text_keys(value: Any, label: str, errors: list[str]) -> None:

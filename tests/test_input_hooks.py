@@ -211,3 +211,87 @@ def test_prompt_log_preserves_source_lines_and_skips_legacy_import(tmp_path, mon
     code, output = run(tmp_path, monkeypatch, capsys, *args)
     result = json.loads(output.out)
     assert code == 0 and (result["recorded"], result["skipped"]) == (0, 2)
+
+
+def test_capture_status_doctor_and_required_hook_failure(tmp_path, monkeypatch, capsys):
+    code, output = run(tmp_path, monkeypatch, capsys, "input", "codex-hook", stdin=hook_payload(tmp_path))
+    assert code == 0
+    response = json.loads(output.out)
+    assert response["bac"]["captured"] is False
+    assert response["bac"]["reason"] == "ledger_missing"
+
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    code, output = run(tmp_path, monkeypatch, capsys, "input", "record", "--json", stdin="captured")
+    assert code == 0
+    receipt = json.loads(output.out)
+    assert receipt["capture_status"] == "full_text"
+
+    code, output = run(tmp_path, monkeypatch, capsys, "input", "doctor", "--json")
+    assert code == 0
+    doctor = json.loads(output.out)
+    assert doctor["input_capture"]["full_text"] == 1
+    assert doctor["hooks"]["codex"]["status"] == "missing"
+
+
+def test_backfill_appends_linked_event_and_is_idempotent(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    code, output = run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        "record",
+        "--event-type",
+        "human_instruction",
+        "--source-type",
+        "human",
+        "--summary",
+        "历史摘要",
+        "--summary-only-reason",
+        "历史导入",
+        "--json",
+    )
+    old_hash = json.loads(output.out)["head_hash"]
+    (tmp_path / "Prompts.md").write_text("# log\n---\n原始输入\n", encoding="utf-8")
+
+    code, output = run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        "input",
+        "backfill",
+        "--source-file",
+        "Prompts.md",
+        "--event-hash",
+        old_hash,
+        "--start-line",
+        "3",
+        "--end-line",
+        "3",
+        "--json",
+    )
+    assert code == 0
+    assert json.loads(output.out)["recorded"] == 1
+    events = read_events(tmp_path / DEFAULT_BAC_FILE)
+    backfill = events[-1]
+    assert backfill["payload"]["backfill"]["previous_event_hash"] == old_hash
+    assert backfill["payload"]["input_capture"]["entrypoint"] == "backfill"
+    assert backfill["payload"]["prompt_text"] == "原始输入\n"
+    assert not verify_events(events).errors
+
+    code, output = run(
+        tmp_path,
+        monkeypatch,
+        capsys,
+        "input",
+        "backfill",
+        "--source-file",
+        "Prompts.md",
+        "--event-hash",
+        old_hash,
+        "--start-line",
+        "3",
+        "--end-line",
+        "3",
+        "--json",
+    )
+    assert code == 0 and json.loads(output.out)["skipped"] == 1

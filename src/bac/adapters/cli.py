@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import socket
+import stat
 import sys
 import urllib.error
 import urllib.request
@@ -25,6 +26,7 @@ from bac.core.anchor import (
 )
 from bac.core.canonicalize import canonical_json
 from bac.core.hash_chain import is_sha256
+from bac.core.intent import INPUT_CAPTURE_STATUSES, input_capture_status
 from bac.core.schema import EVENT_TYPES, SOURCE_TYPES, TRUST_LEVELS
 from bac.core.verify import verify_bac_file
 from bac.report.inspect import timeline
@@ -79,6 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
     record.add_argument("--trust-level", choices=sorted(TRUST_LEVELS))
     record.add_argument("--summary", required=True)
     record.add_argument("--input-event-hash", help="append an AI intent supplement linked to an earlier human input hash")
+    record.add_argument(
+        "--summary-only-reason",
+        help="explicitly justify a human_instruction written without original prompt capture",
+    )
     record.add_argument("--reference-path", action="append", default=[], help="project file used to interpret intent")
     record.add_argument("--reference-json", help="reference list with path, host reading hash and optional locator")
     record.add_argument("--path", action="append", default=[], help="project file path to snapshot")
@@ -109,9 +115,15 @@ def build_parser() -> argparse.ArgumentParser:
     input_record.set_defaults(func=_cmd_input_record)
     input_hook = input_subparsers.add_parser("hook", help="capture a host UserPromptSubmit event from stdin")
     input_hook.add_argument("--host", choices=NATIVE_HOOKS, required=True)
+    input_hook.add_argument("--required", action="store_true", help="return failure when the ledger cannot capture the prompt")
     input_hook.set_defaults(func=_cmd_input_hook)
     codex_hook = input_subparsers.add_parser("codex-hook", help="capture a Codex UserPromptSubmit event from stdin")
+    codex_hook.add_argument("--required", action="store_true", help="return failure when the ledger cannot capture the prompt")
     codex_hook.set_defaults(func=_cmd_input_hook, host="codex")
+    doctor = input_subparsers.add_parser("doctor", help="diagnose BAC input capture and host hook configuration")
+    doctor.add_argument("--host", action="append", help="limit hook checks to a host ID; may be repeated")
+    doctor.add_argument("--json", action="store_true", help="print machine-readable output")
+    doctor.set_defaults(func=_cmd_input_doctor)
     harness_list = input_subparsers.add_parser("harnesses", help="list known harness IDs and BAC entry points")
     harness_list.add_argument("--json", action="store_true", help="print machine-readable output")
     harness_list.set_defaults(func=_cmd_input_harnesses)
@@ -128,6 +140,13 @@ def build_parser() -> argparse.ArgumentParser:
     input_import.add_argument("--source-file", default="Prompts.md")
     input_import.add_argument("--json", action="store_true", help="print machine-readable output")
     input_import.set_defaults(func=_cmd_input_import_log)
+    input_backfill = input_subparsers.add_parser("backfill", help="append original prompts for historical summary-only events")
+    input_backfill.add_argument("--source-file", default="Prompts.md")
+    input_backfill.add_argument("--event-hash", help="summary-only human event to associate with the backfill")
+    input_backfill.add_argument("--start-line", type=int)
+    input_backfill.add_argument("--end-line", type=int)
+    input_backfill.add_argument("--json", action="store_true", help="print machine-readable output")
+    input_backfill.set_defaults(func=_cmd_input_backfill)
 
     verify = subparsers.add_parser("verify", help="verify a BAC ledger")
     verify.add_argument("--require-anchor", action="store_true", help="fail unless a valid remote anchor receipt exists")
@@ -267,6 +286,29 @@ def _cmd_record(args: argparse.Namespace) -> int:
         if "intent_summary" in payload:
             raise ValueError("--input-event-hash cannot be combined with payload.intent_summary")
         payload["intent_summary"] = {"kind": "ai_interpretation", "author_source": "ai", "input_event_hash": args.input_event_hash}
+    summary_only_warning: str | None = None
+    auto_summary_only = False
+    if args.summary_only_reason is not None:
+        if args.event_type != "human_instruction" or args.source_type != "human":
+            raise ValueError("--summary-only-reason is only valid for human_instruction/source_type=human")
+        if not args.summary_only_reason.strip() or len(args.summary_only_reason) > 4000:
+            raise ValueError("--summary-only-reason must contain 1..4000 characters")
+    elif args.event_type == "human_instruction" and args.source_type == "human" and "input_provenance" not in payload:
+        # Keep the historical command usable while making the missing capture
+        # explicit in the event and in the CLI receipt.
+        args.summary_only_reason = "legacy_manual_record"
+        auto_summary_only = True
+        summary_only_warning = (
+            "human_instruction was recorded without the original prompt; use bac input record "
+            "or pass --summary-only-reason with an explicit compatibility reason"
+        )
+    if args.summary_only_reason is not None:
+        payload["capture_gap"] = {"kind": "summary_only", "reason": args.summary_only_reason}
+        payload["input_capture"] = {
+            "status": "legacy_without_text" if auto_summary_only else "manual_summary",
+            "entrypoint": "manual_record",
+            "reason": args.summary_only_reason,
+        }
     references = _intent_references(args)
     with locked_bac_file(bac_path):
         events = read_events(bac_path)
@@ -311,6 +353,8 @@ def _cmd_record(args: argparse.Namespace) -> int:
         "head_hash": event["event_hash"],
         "redactions": event["redactions"],
     }
+    if summary_only_warning:
+        output["warnings"] = [summary_only_warning]
     if config.get("cloud.auto_anchor"):
         checkpoint = _anchor_push_current(root, bac_path)
         output["cloud_anchor"] = {
@@ -333,6 +377,7 @@ def _cmd_input_record(args: argparse.Namespace) -> int:
         references=references, channel=args.channel, host=args.host,
         session_id=args.session_id, message_index=args.message_index, classification=args.classification,
         summary=args.summary, summary_source=args.summary_source,
+        entrypoint="shell",
     )
     if output["recorded"]:
         _maybe_auto_anchor(root, bac_path, events, output)
@@ -349,14 +394,15 @@ def _cmd_input_hook(args: argparse.Namespace) -> int:
             return 0
         root = resolve_project_root(submission.cwd)
         if args.root != "." and root != Path(args.root).resolve():
-            return 0
+            return _hook_uncaptured(args, hook, "project_root_mismatch", str(root / args.bac_file))
         bac_path = _bac_path(root, args.bac_file)
         if not bac_path.is_file():
-            return 0
+            return _hook_uncaptured(args, hook, "ledger_missing", str(bac_path))
 
         result, _ = append_human_input(
             root, bac_path, text=submission.text, channel="ai_tool_user_message", host=args.host,
             session_id=submission.session_id, turn_id=submission.turn_id,
+            entrypoint="native_hook",
         )
     except (OSError, ValueError):
         # Both hosts reserve exit 2 for a blocking hook. Avoid echoing arbitrary stdin or ledger data.
@@ -368,8 +414,32 @@ def _cmd_input_hook(args: argparse.Namespace) -> int:
         context += f" Pass --bac-file {canonical_json(args.bac_file)} as a global option."
     if omission := result.get("prompt_omission_reason"):
         context += f" Original prompt omitted ({omission})."
-    print(canonical_json(hook.render(context)))
+    response = hook.render(context)
+    response["bac"] = {
+        "captured": True,
+        "capture_status": result.get("capture_status"),
+        "input_event_hash": result["input_event_hash"],
+    }
+    print(canonical_json(response))
     return 0
+
+
+def _hook_uncaptured(
+    args: argparse.Namespace, hook: Any, reason: str, bac_file: str,
+) -> int:
+    context = (
+        f"BAC did not capture this {args.host} submission ({reason}). "
+        f"Initialize or check the project ledger at {bac_file}, then run bac input doctor."
+    )
+    response = hook.render(context)
+    response["bac"] = {
+        "captured": False,
+        "status": "uncaptured",
+        "reason": reason,
+        "bac_file": bac_file,
+    }
+    print(canonical_json(response))
+    return 1 if getattr(args, "required", False) else 0
 
 
 def _cmd_input_harnesses(args: argparse.Namespace) -> int:
@@ -423,7 +493,7 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
         _print_output(output, args.json)
         return 0
 
-    blocks = parse_prompt_log_blocks(_read_message_text(str(absolute_source)))
+    blocks = parse_prompt_log_blocks(_read_project_source_text(root, source_path))
     recorded = 0
     skipped = 0
     imported_events: list[dict[str, Any]] = []
@@ -445,6 +515,7 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
                 source_path=source_path.as_posix(),
                 start_line=block["start_line"],
                 end_line=block["end_line"],
+                entrypoint="prompt_log",
             )
             key = human_input_idempotency_key(event)
             if find_human_input_event(known_events, key):
@@ -474,6 +545,263 @@ def _cmd_input_import_log(args: argparse.Namespace) -> int:
             event["event_id"]: reason
             for event in imported_events
             if (reason := event["payload"]["input_provenance"].get("prompt_omission_reason"))
+        },
+    }
+    if recorded:
+        _maybe_auto_anchor(root, bac_path, events, output)
+    _print_output(output, args.json)
+    return 0
+
+
+def _cmd_input_doctor(args: argparse.Namespace) -> int:
+    from bac import __version__
+    from bac.service.input_capture import diagnose_hook_configs
+
+    root = Path(args.root).resolve()
+    bac_path = _bac_path(root, args.bac_file)
+    ledger: dict[str, Any] = {
+        "path": str(bac_path),
+        "exists": bac_path.is_file(),
+        "status": "missing",
+    }
+    events: list[dict[str, Any]] = []
+    errors: list[str] = []
+    warnings: list[str] = []
+    if bac_path.is_file():
+        report = verify_bac_file(bac_path)
+        ledger.update({
+            "status": report.status,
+            "checked_events": report.checked_events,
+            "head_hash": report.head_hash,
+            "verification_errors": report.errors,
+            "verification_warnings": report.warnings,
+        })
+        errors.extend(report.errors)
+        warnings.extend(
+            warning for warning in report.warnings
+            if "human input capture gap" not in warning
+        )
+        try:
+            events = read_events(bac_path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"could not read BAC events: {exc}")
+    else:
+        errors.append(f"BAC file does not exist: {bac_path}")
+
+    selected_hosts = args.host or ["codex", "claude-code"]
+    hooks = diagnose_hook_configs(root, bac_path, selected_hosts)
+    for item in hooks.values():
+        warnings.extend(item.get("warnings", []))
+        if item["status"] in {"invalid", "misconfigured"}:
+            errors.extend(item.get("errors", []))
+
+    capture = _capture_diagnostics(events)
+    if capture["capture_gap_count"]:
+        warnings.append(
+            f"{capture['capture_gap_count']} human instruction event(s) lack complete original prompt capture"
+        )
+    if errors:
+        status = "fail"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "pass"
+    output = {
+        "status": status,
+        "bac_version": __version__,
+        "bac_file": str(bac_path),
+        "hosts": selected_hosts,
+        "ledger": ledger,
+        "hooks": hooks,
+        "input_capture": capture,
+        "checks": [
+            {"id": "ledger", "status": ledger["status"]},
+            *[
+                {"id": f"hook:{host}", "status": item["status"]}
+                for host, item in hooks.items()
+            ],
+            {
+                "id": "input_capture",
+                "status": "gap" if capture["capture_gap_count"] else "ok",
+            },
+        ],
+        "errors": _unique_strings(errors),
+        "warnings": _unique_strings(warnings),
+        "repair_suggestions": _doctor_suggestions(ledger, hooks, capture),
+    }
+    if args.json:
+        print(canonical_json(output))
+    else:
+        _print_doctor_text(output)
+    return 0 if status in {"pass", "warn"} else 1
+
+
+def _capture_diagnostics(events: list[dict[str, Any]]) -> dict[str, Any]:
+    from bac.core.schema import parse_created_at
+
+    counts = {status: 0 for status in INPUT_CAPTURE_STATUSES}
+    total = 0
+    latest: str | None = None
+    for event in events:
+        if event.get("source_type") != "human" or event.get("event_type") not in {
+            "human_instruction", "human_review", "human_approval",
+        }:
+            continue
+        status = input_capture_status(event)
+        if status is None:
+            continue
+        total += 1
+        counts[status] += 1
+        created_at = event.get("created_at")
+        if isinstance(created_at, str):
+            try:
+                if latest is None or parse_created_at(created_at) > parse_created_at(latest):
+                    latest = created_at
+            except ValueError:
+                pass
+    return {
+        "human_input_events": total,
+        **counts,
+        "capture_gap_count": counts["legacy_without_text"] + counts["manual_summary"],
+        "latest_input_event_at": latest,
+    }
+
+
+def _doctor_suggestions(
+    ledger: dict[str, Any], hooks: dict[str, dict[str, Any]], capture: dict[str, Any],
+) -> list[str]:
+    suggestions: list[str] = []
+    if not ledger.get("exists"):
+        suggestions.append("Run bac init in the project before starting the AI tool.")
+    for host, item in hooks.items():
+        if item.get("status") in {"missing", "unconfigured", "misconfigured", "invalid"}:
+            suggestions.append(f"Configure the project {host} UserPromptSubmit hook or use bac input record explicitly.")
+    if capture.get("capture_gap_count"):
+        suggestions.append("Use bac input backfill with the original prompt log to append missing prompt evidence.")
+    return suggestions
+
+
+def _print_doctor_text(output: dict[str, Any]) -> None:
+    print(f"status: {output['status']}")
+    print(f"bac_file: {output['bac_file']}")
+    print(f"input_events: {output['input_capture']['human_input_events']}")
+    for warning in output["warnings"]:
+        print(f"warning: {warning}")
+    for error in output["errors"]:
+        print(f"error: {error}")
+
+
+def _unique_strings(values: list[str]) -> list[str]:
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def _cmd_input_backfill(args: argparse.Namespace) -> int:
+    from bac.core.hash_chain import attach_event_hash
+    from bac.core.intent import input_capture_status
+
+    root = Path(args.root).resolve()
+    bac_path = _bac_path(root, args.bac_file)
+    source_path = _project_relative_path(root, args.source_file)
+    source_text = _read_project_source_text(root, source_path)
+    blocks = parse_prompt_log_blocks(source_text)
+    if args.start_line is not None or args.end_line is not None:
+        if args.start_line is None or args.end_line is None or args.start_line < 1 or args.end_line < args.start_line:
+            raise ValueError("--start-line and --end-line must be positive and ordered")
+        blocks = [
+            block for block in blocks
+            if block["start_line"] == args.start_line and block["end_line"] == args.end_line
+        ]
+        if not blocks:
+            raise ValueError("no prompt log block matches the requested line range")
+    with locked_bac_file(bac_path):
+        events = read_events(bac_path)
+        if not events:
+            raise FileNotFoundError(f"BAC file is empty or missing: {bac_path}")
+        target = None
+        if args.event_hash:
+            if not is_sha256(args.event_hash):
+                raise ValueError("--event-hash must be sha256:<hex>")
+            target = next((event for event in events if event.get("event_hash") == args.event_hash), None)
+            if target is None:
+                raise ValueError("--event-hash must reference an event in this ledger")
+            if target.get("source_type") != "human" or target.get("event_type") != "human_instruction":
+                raise ValueError("backfill target must be a human_instruction event")
+            if input_capture_status(target) not in {"legacy_without_text", "manual_summary"}:
+                raise ValueError("backfill target already has captured or intentionally omitted original text")
+
+        recorded = 0
+        skipped = 0
+        event_ids: list[str] = []
+        backfill_events: list[dict[str, Any]] = []
+        known_events = list(events)
+        for block in blocks:
+            head_hash = known_events[-1].get("event_hash")
+            if not isinstance(head_hash, str):
+                raise ValueError("current BAC head is missing event_hash")
+            draft = build_human_input_event(
+                root=root,
+                project_binding=known_events[-1]["project"],
+                prev_event_hash=head_hash,
+                text=block["text"],
+                channel="prompt_log",
+                source_path=source_path.as_posix(),
+                start_line=block["start_line"],
+                end_line=block["end_line"],
+                entrypoint="backfill",
+            )
+            key = human_input_idempotency_key(draft)
+            if find_human_input_event(known_events, key):
+                skipped += 1
+                continue
+            if target is None:
+                message_hash = draft["payload"]["input_provenance"]["message_hash"]
+                candidates = [
+                    event for event in known_events
+                    if event.get("source_type") == "human"
+                    and event.get("event_type") == "human_instruction"
+                    and input_capture_status(event) in {"legacy_without_text", "manual_summary"}
+                    and event.get("payload", {}).get("input_provenance", {}).get("message_hash") == message_hash
+                ]
+                if len(candidates) == 1:
+                    target = candidates[0]
+                elif not candidates:
+                    raise ValueError("backfill requires --event-hash when no unique summary-only event matches the prompt")
+                else:
+                    raise ValueError("backfill requires --event-hash when multiple summary-only events match the prompt")
+            target_provenance = target.get("payload", {}).get("input_provenance")
+            if isinstance(target_provenance, dict):
+                declared_source = target_provenance.get("source_path")
+                declared_start = target_provenance.get("start_line")
+                declared_end = target_provenance.get("end_line")
+                if (
+                    declared_source is not None and declared_source != source_path.as_posix()
+                    or declared_start is not None and declared_start != block["start_line"]
+                    or declared_end is not None and declared_end != block["end_line"]
+                ):
+                    raise ValueError("backfill source block does not match the historical event provenance")
+            draft["payload"]["backfill"] = {
+                "previous_event_hash": target["event_hash"],
+                "source_path": source_path.as_posix(),
+                "start_line": block["start_line"],
+                "end_line": block["end_line"],
+                "recorded_at": draft["created_at"],
+            }
+            draft = attach_event_hash(draft)
+            append_event(bac_path, draft, lock=False)
+            known_events.append(draft)
+            backfill_events.append(draft)
+            event_ids.append(draft["event_id"])
+            recorded += 1
+            target = None if args.event_hash is None else target
+    output = {
+        "status": "backfilled" if recorded else "skipped",
+        "recorded": recorded,
+        "skipped": skipped,
+        "source_file": source_path.as_posix(),
+        "event_ids": event_ids,
+        "head_hash": known_events[-1].get("event_hash"),
+        "capture_statuses": {
+            event["event_id"]: input_capture_status(event) for event in backfill_events
         },
     }
     if recorded:
@@ -839,12 +1167,77 @@ def _read_message_text(message_file: str | None) -> str:
 
 def _project_relative_path(root: Path, raw_path: str) -> Path:
     project_root = root.resolve()
-    resolved = (project_root / raw_path).resolve()
+    candidate = project_root / raw_path
+    current = project_root
+    try:
+        parts = Path(raw_path).parts
+    except TypeError as exc:
+        raise ValueError(f"invalid project path: {raw_path}") from exc
+    if ".." in parts:
+        raise ValueError(f"project path cannot contain '..': {raw_path}")
+    for part in parts:
+        if part in {"", "."}:
+            continue
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"project path cannot traverse a symlink: {raw_path}")
+    resolved = candidate.resolve()
     try:
         relative = resolved.relative_to(project_root)
     except ValueError as exc:
         raise ValueError(f"source-file is outside project root: {raw_path}") from exc
     return relative
+
+
+def _read_project_source_text(root: Path, relative: Path) -> str:
+    """Read a project-local log while rejecting symlinks and mid-read changes."""
+    project_root = root.resolve()
+    target = project_root / relative
+    current = project_root
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("source-file cannot traverse a symlink")
+    if target.is_symlink():
+        raise ValueError("source-file cannot be a symlink")
+    try:
+        descriptor = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        raise ValueError(f"could not read source-file: {exc}") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError("source-file must be a regular file")
+        chunks: list[bytes] = []
+        remaining = before.st_size
+        while remaining:
+            chunk = os.read(descriptor, min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+        after = os.fstat(descriptor)
+        try:
+            current = os.stat(target, follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError("source-file changed while it was being read; read it again") from exc
+    finally:
+        os.close(descriptor)
+    if (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+    ) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+    ) or (
+        before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns
+    ) != (
+        current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns
+    ):
+        raise ValueError("source-file changed while it was being read; read it again")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("source-file must be UTF-8 text") from exc
 
 
 def _maybe_auto_anchor(

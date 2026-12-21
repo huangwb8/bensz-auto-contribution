@@ -21,6 +21,9 @@ class InputReceipt(BaseModel):
     message_hash: str
     message_index: int
     recorded_full_text: bool
+    capture_status: Literal[
+        "full_text", "omitted_sensitive", "omitted_size", "legacy_without_text", "manual_summary"
+    ] | None = None
     prompt_omission_reason: str | None = None
 
 
@@ -49,7 +52,7 @@ def run_input_server(root: Path, bac_path: Path, *, host: str) -> None:
         try:
             receipt, _ = append_human_input(
                 root, bac_path, text=message, host=host,
-                session_id=session_id, message_index=message_index, summary=summary,
+                session_id=session_id, message_index=message_index, summary=summary, entrypoint="mcp",
             )
         except FileNotFoundError:
             raise ToolError("Initialize the configured project ledger with bac init and retry with the same submission.") from None

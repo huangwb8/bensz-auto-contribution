@@ -168,6 +168,7 @@ def build_human_input_event(
     summary_source: str | None = None,
     references: list[dict[str, Any]] | None = None,
     project_binding: dict[str, Any] | None = None,
+    entrypoint: str = "input_record",
 ) -> dict[str, Any]:
     summary, payload, evidence = build_human_input_evidence(
         text=text,
@@ -184,6 +185,11 @@ def build_human_input_event(
         summary_source=summary_source,
     )
     provenance = payload["input_provenance"]
+    payload["input_capture"] = {
+        "status": "legacy_without_text",
+        "entrypoint": entrypoint,
+        "diagnosed_at": utc_now(),
+    }
     event_type = human_input_event_type(provenance["classification"])
     event = build_record_event(
         root=root,
@@ -204,19 +210,32 @@ def attach_original_prompt(event: dict[str, Any], text: str) -> dict[str, Any]:
     """Preserve the original text on a newly built human input event."""
     payload = event["payload"]
     provenance = payload["input_provenance"]
+    capture = payload.setdefault("input_capture", {"entrypoint": "input_record"})
+    if not isinstance(capture, dict):
+        capture = {"entrypoint": "input_record"}
+        payload["input_capture"] = capture
+    entrypoint = capture.get("entrypoint")
+    if not isinstance(entrypoint, str) or not entrypoint.strip():
+        entrypoint = "input_record"
+    capture["entrypoint"] = entrypoint
     provenance.pop("prompt_omission_reason", None)
+    payload.pop("prompt_text", None)
+    provenance.pop("prompt_text_hash", None)
     if contains_sensitive_text(text):
         provenance["prompt_omission_reason"] = "sensitive_pattern"
+        capture["status"] = "omitted_sensitive"
         return attach_event_hash(event)
 
     payload["prompt_text"] = text
     provenance["recorded_full_text"] = True
     provenance["prompt_text_hash"] = sha256_digest(text.encode("utf-8"))
+    capture["status"] = "full_text"
     if len(canonical_json(event).encode("utf-8")) > MAX_MEMBER_UNCOMPRESSED_BYTES:
         del payload["prompt_text"]
         del provenance["prompt_text_hash"]
         provenance["recorded_full_text"] = False
         provenance["prompt_omission_reason"] = "event_size_limit"
+        capture["status"] = "omitted_size"
     return attach_event_hash(event)
 
 

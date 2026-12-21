@@ -103,6 +103,8 @@ bac inspect
 
 本仓库提供 Codex 和 Claude Code 的 `UserPromptSubmit` 项目钩子。Codex 首次使用时在 `/hooks` 中审阅并信任 BAC 钩子，也可捕获回合中的补充输入。Claude Code 从项目根目录启动时读取 `.claude/settings.json`。其他宿主可在收到用户消息时调用 `bac input record --host <宿主名>`。`Prompts.md` 导入适合历史补录或交叉核验。详见 [宿主接入与原文记录](docs/bac-tutorial.md#宿主自动捕获与原文记录)。
 
+开始 AI 会话前可运行 `bac input doctor --json`，检查账本、项目级 hook、最近输入和摘要-only 缺口。账本缺失时，原生 hook 会返回结构化的 `captured=false`，受管项目可增加 `--required` 让 hook 失败。历史摘要-only 指令可用 `bac input backfill --source-file Prompts.md --event-hash <旧事件hash>` 追加原始文本证据，旧事件不会被覆盖。
+
 使用本地 MCP 时，在项目根目录运行以下命令，将导出的 JSON 添加到宿主或 CC Switch 的 MCP 配置。
 
 ```bash

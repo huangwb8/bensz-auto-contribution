@@ -457,11 +457,14 @@ bac record \
 - 可选 `host`、`session_id` 和 `message_index`。给出会话 ID 而省略消息序号时，在写锁内分配下一序号。
 - `message_hash`，基于 BAC 域分离后的规范化文本计算
 - `recorded_full_text` 表示是否写入 `payload.prompt_text`。成功保存原文时为 `true`，并记录 `prompt_text_hash`。
+- `payload.input_capture.status` 会标记 `full_text`、`omitted_sensitive`、`omitted_size`、`legacy_without_text` 或 `manual_summary`，`entrypoint` 记录 native hook、Shell、MCP、日志导入或补录入口。
 - `classification`，可为 `instruction`、`review` 或显式 `approval`
 - 脱敏 `summary` 和脱敏 `excerpt`
 - `payload.intent_summary`：显式标记摘要类型与撰写来源
 
 所有输入入口都保存原始 prompt。`message_hash` 可用于审计和幂等跳过。短输入或容易猜测的输入仍可能通过字典匹配验证。
+
+使用 `bac input doctor --json` 可在开始工作前检查账本验证结果、项目级 Codex／Claude Code hook、最近输入时间和摘要-only 缺口。缺少账本的 native hook 会返回 `captured=false` 的结构化回执，受管项目可为 hook 增加 `--required` 让该情况返回失败。摘要-only 的 `human_instruction` 仍兼容 `bac record`，但会写入 `capture_gap` 并在回执中提示使用 `bac input record`。
 
 ### 宿主自动捕获与原文记录
 
@@ -488,6 +491,8 @@ bac --bac-file .bac-private/contribution.bac inspect --human --include-prompt --
 向私有账本自动写入时，可配置 `UserPromptSubmit` 命令 `bac --bac-file .bac-private/contribution.bac input hook --host claude-code`，Codex 使用 `--host codex`。现有配置可以保留旧参数 `--store-prompt`，它已没有开关作用。普通 `inspect` 展示摘要，带 `--include-prompt --json` 导出原文。账本和导出文件均包含可读原文。
 
 原文写在 `payload.prompt_text`，保留宿主交付的前后空白与换行。`input_provenance.prompt_text_hash` 是原文 UTF-8 字节的独立 SHA-256。已有的 `message_hash` 仍使用规范化文本。`bac verify` 核对两种摘要。`bac input import-log` 按日志格式识别输入块，保存对应的原始行，包括块内空行和换行符。命中敏感模式或加上原文后超过单条事件大小上限时，保留脱敏记录，事件和写入回执均标明原文缺失原因。敏感模式只能识别部分敏感文本。历史账本继续可读，重试时沿用原事件。含原文的新事件需升级 BAC 后验证。
+
+历史账本若只有摘要，可以使用受限的追加式补录。`bac input backfill --source-file Prompts.md --event-hash <旧事件hash>` 会从项目内日志追加新的人类输入事件，写入旧事件 hash、来源路径、行号、原文保存状态和补录时间。重复执行按来源区块幂等跳过，不会修改旧事件。补录只接受项目内的普通 UTF-8 文件，并检测符号链接和读取期间变化。
 
 ### 跨宿主显式接入
 

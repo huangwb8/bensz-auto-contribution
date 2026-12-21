@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-21
+
+### Added（新增）
+
+- 新增 `bac input doctor --json`、`bac input backfill` 和输入捕获状态字段，诊断项目级 hook、账本状态、最近输入及摘要-only 缺口，并以追加事件方式补录历史原文。
+
+### Fixed（修复）
+
+- native hook 在账本缺失或项目根不匹配时不再静默成功，返回 `captured=false` 的结构化状态；`bac verify` 和 `inspect` 现在区分完整原文、敏感／大小省略、历史摘要-only 与人工摘要记录。
+- 通用 `record human_instruction` 保留兼容性并标记 `capture_gap`，推荐使用 `bac input record` 捕获宿主交付的原文。补录读取限制在项目目录，拒绝符号链接和读取期间变化。
+
 ## [1.4.2] - 2026-12-12
 
 ### Fixed（修复）

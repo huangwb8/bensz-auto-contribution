@@ -7,7 +7,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 from bac.core.schema import parse_created_at
-from bac.core.intent import is_human_input_event
+from bac.core.intent import input_capture_status, is_human_input_event
 
 
 def timeline(
@@ -54,6 +54,11 @@ def timeline(
         }
         if isinstance(provenance, dict):
             item["input_provenance"] = _input_provenance_summary(provenance)
+            capture = payload.get("input_capture")
+            if isinstance(capture, dict):
+                item["input_capture"] = _input_capture_summary(capture)
+            else:
+                item["input_capture"] = {"status": input_capture_status(event)}
             if include_prompt and is_human_input_event(event) and provenance.get("recorded_full_text") is True:
                 if isinstance(prompt := payload.get("prompt_text"), str):
                     item["prompt_text"] = prompt
@@ -62,6 +67,14 @@ def timeline(
         if isinstance(payload, dict) and isinstance(payload.get("intent_summary"), dict):
             item["intent_summary"] = deepcopy(payload["intent_summary"])
             item["intent_references"] = _intent_details(event)["intent_references"]
+        if isinstance(payload, dict) and isinstance(payload.get("backfill"), dict):
+            item["backfill"] = {
+                key: payload["backfill"][key]
+                for key in ("previous_event_hash", "source_path", "start_line", "end_line", "recorded_at")
+                if key in payload["backfill"]
+            }
+        elif event.get("event_type") == "human_instruction" and event.get("source_type") == "human":
+            item["input_capture"] = {"status": input_capture_status(event)}
         items.append(item)
     return items
 
@@ -184,3 +197,11 @@ def _input_provenance_summary(provenance: dict[str, Any]) -> dict[str, Any]:
         "prompt_omission_reason",
     )
     return {key: provenance[key] for key in keys if key in provenance}
+
+
+def _input_capture_summary(capture: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: capture[key]
+        for key in ("status", "entrypoint", "diagnosed_at", "reason")
+        if key in capture
+    }
