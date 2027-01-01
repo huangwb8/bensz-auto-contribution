@@ -2,7 +2,17 @@
 
 本文件记录项目重要变更，格式遵循 Keep a Changelog，并优先维护 `[Unreleased]`。
 
-## [Unreleased]
+## [1.4.4] - 2027-01-01
+
+### Fixed（修复）
+
+- `bac record` 通过显式理由或兼容命令仅写入指令摘要时，回执均报告捕获状态、入口、未保存原文及操作提示。显式理由经脱敏返回。`inspect --json` 保留已有捕获信息，`verify` 警告与 `input doctor` 统计包含同一批历史缺口。
+- 项目提交钩子使用 `--native-output`，让严格解析响应的 Codex 能收到事件 hash 与捕获状态。直接调用 CLI 仍默认保留顶层 `bac` 回执。`input doctor` 识别项目的 Python 钩子脚本。
+- BAC Viewer 的中英文时间线和 Git 对比详情区分仅摘要、兼容写入、原因未知、敏感省略和超限省略。双语接入说明与教程更新为先核对账本和既有回执，再交付可信原文。历史事件保持原样。
+
+### Changed（变更）
+
+- 更新 Python 包和 BAC Anchor Server 至 `1.4.4`、BAC Viewer 至 `0.1.7`，同步 Marketplace 上传指南的目标版本；`0.1.6` 已于上一周期公开上架，本轮经人类确认递增。
 
 ## [1.4.3] - 2026-12-21
 

@@ -66,7 +66,9 @@
   "No matching events.": "没有匹配的记录。",
   "No summary provided": "未提供摘要",
   "Original prompt": "原始提示词",
-  "This event has no stored original prompt.": "此事件未保存原始提示词。",
+  "Only a summary was recorded.": "仅记录摘要。",
+  "Only a summary was recorded. The legacy command did not capture the original prompt.": "仅记录摘要。旧版兼容命令未采集原文。",
+  "The original prompt was not saved. The reason is unknown.": "未保存原文，原因未知。",
   "The prompt matched a sensitive pattern and was omitted.": "原文命中敏感模式，未保存。",
   "The prompt exceeded the event size limit and was omitted.": "原文超过单条事件大小上限，未保存。",
   "Declared actor": "记录者声明",
@@ -182,7 +184,24 @@
     const text = language === 'zh-CN' ? chinese[message] ?? message : message;
     return text.replace(/\{(\d+)\}/g, (match, index) => index < values.length ? String(values[index]) : match);
   }
-  const api = { t, setLanguage, getLanguage };
+  function missingPromptMessage({ input_provenance, input_capture, capture_gap }) {
+    // Only translate known markers. Free-form reasons may contain private text.
+    const reason = input_provenance?.prompt_omission_reason;
+    const status = input_capture?.status;
+    if (reason === 'sensitive_pattern' || (!reason && status === 'omitted_sensitive')) {
+      return t('The prompt matched a sensitive pattern and was omitted.');
+    }
+    if (reason === 'event_size_limit' || (!reason && status === 'omitted_size')) {
+      return t('The prompt exceeded the event size limit and was omitted.');
+    }
+    if (status === 'manual_summary') return t('Only a summary was recorded.');
+    if (input_capture?.reason === 'legacy_manual_record' || capture_gap?.reason === 'legacy_manual_record') {
+      return t('Only a summary was recorded. The legacy command did not capture the original prompt.');
+    }
+    if (capture_gap?.kind === 'summary_only') return t('Only a summary was recorded.');
+    return t('The original prompt was not saved. The reason is unknown.');
+  }
+  const api = { t, setLanguage, getLanguage, missingPromptMessage };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.BacI18n = api;
 })(typeof globalThis === 'object' ? globalThis : this);

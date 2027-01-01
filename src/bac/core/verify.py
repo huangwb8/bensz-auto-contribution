@@ -20,6 +20,7 @@ from bac.core.container import (
 from bac.core.hash_chain import compute_event_hash, is_sha256
 from bac.core.intent import (
     HUMAN_INPUT_FORMAT,
+    INPUT_CAPTURE_GAPS,
     INPUT_CAPTURE_STATUSES,
     input_capture_status,
     is_human_input_event,
@@ -158,12 +159,10 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
         if _validate_human_input_provenance(event, errors):
             has_human_input_provenance = True
         capture_status = input_capture_status(event)
-        if capture_status is not None and event.get("source_type") == "human":
+        if capture_status is not None:
             capture_total += 1
             capture_counts[capture_status] += 1
-            capture = event.get("payload", {}).get("input_capture") if isinstance(event.get("payload"), dict) else None
-            auto_legacy = isinstance(capture, dict) and capture.get("reason") == "legacy_manual_record"
-            if capture_status in {"legacy_without_text", "manual_summary"} and not auto_legacy:
+            if capture_status in INPUT_CAPTURE_GAPS:
                 capture_gap_events.append((str(event_id), capture_status))
         if _is_ai_activity(event):
             has_ai_activity = True
@@ -283,7 +282,7 @@ def verify_events(events: list[Any], require_anchor: bool = False) -> Verificati
         input_capture={
             "human_input_events": capture_total,
             **capture_counts,
-            "capture_gap_count": capture_counts["legacy_without_text"] + capture_counts["manual_summary"],
+            "capture_gap_count": len(capture_gap_events),
         },
         warnings=warnings,
         errors=errors,

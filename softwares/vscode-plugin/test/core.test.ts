@@ -1,4 +1,4 @@
-import { t, setLanguage, getLanguage } from '../src/i18n';
+import { t, setLanguage, getLanguage, missingPromptMessage } from '../src/i18n';
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { mkdtemp, mkdir, symlink, rm, readFile, writeFile } from 'node:fs/promises';
@@ -86,6 +86,37 @@ test('defaults to English, supports explicit Chinese and keeps inserted evidence
   setLanguage('unexpected-locale');
   assert.equal(getLanguage(), 'en');
   await assert.rejects(readLedger(Buffer.alloc(MAX_BAC_BYTES + 1)), /ledger exceeds/);
+});
+
+test('explains missing prompts using only known markers in both languages', () => {
+  const unknown = { en: 'The original prompt was not saved. The reason is unknown.', 'zh-CN': '未保存原文，原因未知。' };
+  const summary = { en: 'Only a summary was recorded.', 'zh-CN': '仅记录摘要。' };
+  const legacy = {
+    en: 'Only a summary was recorded. The legacy command did not capture the original prompt.',
+    'zh-CN': '仅记录摘要。旧版兼容命令未采集原文。',
+  };
+  const reason = '<img src=x> password=fixture';
+  try {
+    for (const language of ['en', 'zh-CN'] as const) {
+      setLanguage(language);
+      assert.equal(missingPromptMessage({}), unknown[language]);
+      assert.equal(missingPromptMessage({ input_provenance: { message_hash: 'digest' } }), unknown[language]);
+      assert.equal(missingPromptMessage({ input_capture: { status: 'legacy_without_text', reason } }), unknown[language]);
+      assert.equal(missingPromptMessage({ input_capture: { status: 'manual_summary', reason } }), summary[language]);
+      assert.equal(missingPromptMessage({ capture_gap: { kind: 'summary_only', reason } }), summary[language]);
+      assert.equal(missingPromptMessage({ input_capture: { status: 'legacy_without_text', reason: 'legacy_manual_record' } }), legacy[language]);
+      for (const [marker, status, en, zh] of [
+        ['sensitive_pattern', 'omitted_sensitive', 'The prompt matched a sensitive pattern and was omitted.', '原文命中敏感模式，未保存。'],
+        ['event_size_limit', 'omitted_size', 'The prompt exceeded the event size limit and was omitted.', '原文超过单条事件大小上限，未保存。'],
+      ]) {
+        const expected = language === 'en' ? en : zh;
+        assert.equal(missingPromptMessage({ input_capture: { status } }), expected);
+        assert.equal(missingPromptMessage({
+          input_provenance: { prompt_omission_reason: marker }, capture_gap: { kind: 'summary_only' },
+        }), expected);
+      }
+    }
+  } finally { setLanguage('en'); }
 });
 
 test('validates Git URI paths and preserves special index/merge references', () => {

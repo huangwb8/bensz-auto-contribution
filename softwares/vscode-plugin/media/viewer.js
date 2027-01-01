@@ -113,7 +113,7 @@
     if (event.source_type === 'human') {
       const title = node('h3', '', t('Original prompt'));
       title.id = 'original-prompt-title';
-      const { prompt_text: prompt, input_provenance: provenance } = event.payload;
+      const { prompt_text: prompt } = event.payload;
       $('detail').append(title);
       if (typeof prompt === 'string') {
         const original = node('pre', 'original-prompt', prompt);
@@ -121,10 +121,7 @@
         original.setAttribute('aria-labelledby', title.id);
         $('detail').append(original);
       } else {
-        let message = 'This event has no stored original prompt.';
-        if (provenance?.prompt_omission_reason === 'sensitive_pattern') message = 'The prompt matched a sensitive pattern and was omitted.';
-        if (provenance?.prompt_omission_reason === 'event_size_limit') message = 'The prompt exceeded the event size limit and was omitted.';
-        $('detail').append(node('p', 'note', t(message)));
+        $('detail').append(node('p', 'note', BacI18n.missingPromptMessage(event.payload)));
       }
     }
     const meta = node('dl', 'metadata');

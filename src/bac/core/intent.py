@@ -14,12 +14,12 @@ SUMMARY_AUTHORS = {"ai_interpretation": "ai", "human_summary": "human", "excerpt
 HUMAN_INPUT_TYPES = {"human_instruction", "human_review", "human_approval"}
 FORBIDDEN_INPUT_TEXT_KEYS = {"full_text", "raw_text", "message", "prompt_text"}
 PROMPT_OMISSION_REASONS = {"sensitive_pattern", "event_size_limit"}
+INPUT_CAPTURE_GAPS = {"legacy_without_text", "manual_summary"}
 INPUT_CAPTURE_STATUSES = {
+    *INPUT_CAPTURE_GAPS,
     "full_text",
     "omitted_sensitive",
     "omitted_size",
-    "legacy_without_text",
-    "manual_summary",
 }
 
 
@@ -44,13 +44,15 @@ def is_human_input_event(event: dict[str, Any]) -> bool:
 
 def input_capture_status(event: dict[str, Any]) -> str | None:
     """Return the stable capture status for an event without exposing prompt text."""
+    if event.get("source_type") != "human" or event.get("event_type") not in HUMAN_INPUT_TYPES:
+        return None
     payload = event.get("payload")
     if not isinstance(payload, dict):
         return None
     capture = payload.get("input_capture")
     provenance = payload.get("input_provenance")
     if not isinstance(provenance, dict):
-        if isinstance(capture, dict) and capture.get("status") in {"legacy_without_text", "manual_summary"}:
+        if isinstance(capture, dict) and capture.get("status") in INPUT_CAPTURE_GAPS:
             return capture["status"]
         return "legacy_without_text" if event.get("event_type") == "human_instruction" else None
     if provenance.get("recorded_full_text") is True:
@@ -203,7 +205,7 @@ def _validate_input_capture(
             except ValueError:
                 errors.append("payload.input_capture.diagnosed_at must be an ISO-8601 timestamp")
     if not isinstance(provenance, dict):
-        if status not in {"legacy_without_text", "manual_summary"}:
+        if status not in INPUT_CAPTURE_GAPS:
             errors.append("payload.input_capture status requires input_provenance")
         return
     recorded = provenance.get("recorded_full_text")

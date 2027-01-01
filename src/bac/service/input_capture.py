@@ -143,6 +143,10 @@ def _is_bac_hook_command(command: str, host: str) -> bool:
     except ValueError:
         return False
     normalized = [token.lower() for token in tokens]
+    if len(tokens) >= 2 and Path(tokens[1]).parts[-2:] == ("tools", "record-bac-input.py"):
+        return Path(tokens[0]).name.startswith("python") and (
+            f"--host={host}" in tokens or ("--host", host) in zip(tokens, tokens[1:])
+        )
     has_bac = "bac" in normalized or any(token.endswith("/bac") for token in normalized)
     has_input = "input" in normalized
     has_hook = any("hook" in token for token in normalized)

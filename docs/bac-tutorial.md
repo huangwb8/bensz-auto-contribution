@@ -55,32 +55,26 @@ genesis -> human_instruction -> ai_generation -> file_change -> test_result -> c
 python -m pip install -e .
 ```
 
-在目标项目中初始化：
+在项目根目录先确认账本路径和可见范围。以下示例在新项目中使用默认账本 `docs/contribution.bac`。已有账本跳过初始化。私有输入应为每条命令指定同一个项目内私有路径，如 `bac --bac-file .bac-private/contribution.bac …`，并设置访问权限、排除版本跟踪。密钥不要入账。
 
 ```bash
 bac init
+bac input doctor --json
+bac inspect --human --json
 ```
 
-记录用户需求：
+若原生钩子已返回本次 `input_event_hash`，直接复用它，AI 的理解可另记为关联的 `ai_generation`。无回执时先在目标账本按宿主、会话、序号和消息摘要值核对。确认尚未记录且持有可信原文后，再通过标准输入或 `--message-file` 交付。以下两行是演示输入，接入时传入实际消息、宿主、稳定会话 ID 和消息序号，重试沿用原值。
 
 ```bash
-bac record \
-  --event-type human_instruction \
-  --source-type human \
-  --summary "用户要求添加 BAC 验证流程"
+printf '%s\n' '请添加 BAC 验证流程。' '保留现有命令。' | bac input record \
+  --host codex --session-id demo-1 --message-index 1 \
+  --summary "添加验证流程并保留现有命令" --summary-source ai --json
+bac inspect --human --json
 ```
 
-AI tool 宿主收到用户输入框消息时，应优先用 `bac input record` 记录低敏人类输入证据：
+核对返回的 `input_event_hash` 对应唯一一条人类输入。`capture_status=full_text` 和 `recorded_full_text=true` 表示此事件保存了原文。退出码为零或 `status=recorded` 只能说明命令成功或已写入事件。缺少可信原文时报告缺口，不用摘要重建原话。
 
-```bash
-bac input record \
-  --host codex \
-  --session-id s1 \
-  --message-index 1 \
-  --message-file /tmp/user-message.txt
-```
-
-历史 `Prompts.md`、聊天导出或 issue/PR 评论可以作为补充导入来源，但不应成为系统正确性的前提：
+若另有获准导入且尚未记录的历史消息，可从项目内日志补充导入。不要将已捕获的消息再次导入。
 
 ```bash
 bac input import-log --source-file Prompts.md
@@ -462,18 +456,24 @@ bac record \
 - 脱敏 `summary` 和脱敏 `excerpt`
 - `payload.intent_summary`：显式标记摘要类型与撰写来源
 
-所有输入入口都保存原始 prompt。`message_hash` 可用于审计和幂等跳过。短输入或容易猜测的输入仍可能通过字典匹配验证。
+原生钩子、Shell、MCP 和日志导入默认保存宿主交付的原文，敏感和超限输入除外。`message_hash` 可用于审计和幂等跳过。短输入或容易猜测的输入仍可能通过字典匹配验证。
 
-使用 `bac input doctor --json` 可在开始工作前检查账本验证结果、项目级 Codex／Claude Code hook、最近输入时间和摘要-only 缺口。缺少账本的 native hook 会返回 `captured=false` 的结构化回执，受管项目可为 hook 增加 `--required` 让该情况返回失败。摘要-only 的 `human_instruction` 仍兼容 `bac record`，但会写入 `capture_gap` 并在回执中提示使用 `bac input record`。
+仅有摘要时，`bac record --event-type human_instruction --source-type human` 仍可写入。显式传入 `--summary-only-reason` 时返回 `capture_status=manual_summary` 和脱敏后的 `capture_reason`。兼容旧调用时返回 `capture_status=legacy_without_text`。两者都写入 `capture_gap.kind=summary_only`，回执包含 `capture_entrypoint=manual_record`、`recorded_full_text=false` 和引导使用输入入口的警告。理由是写入方声明，不能据此认定调用者身份。
+
+`bac verify --json` 与 `bac input doctor --json` 对同一账本按 `manual_summary` 和 `legacy_without_text` 统计 `input_capture.capture_gap_count`。单个缺口的验证警告定位事件，多个缺口汇总数量。仅有消息 hash 或无捕获标记的旧指令按历史缺口计入，不能推断具体原因。敏感或超限省略单列，无来源及捕获标记的手动审阅、批准不计入。补录会追加证据，原事件仍在历史缺口数中。
 
 ### 宿主自动捕获与原文记录
 
-本仓库为 Codex 和 Claude Code 配置了 `UserPromptSubmit`。两个钩子共用写入逻辑，按宿主与会话在账本写锁内分配消息序号。钩子只做本地写入，跳过子代理、空文本和未初始化账本。每次成功写入后，宿主收到输入事件的 hash，可据此追加 AI 理解。
+接入前运行 `bac input doctor --json` 核对目标账本、项目级钩子、最近输入和历史缺口。每个宿主只配置并信任一个 `UserPromptSubmit` 入口。配置存在无法证明钩子实际运行。获准后提交一条无敏感信息的多行消息，核对 `hookSpecificOutput.additionalContext` 中的事件 hash 和 `capture_status`。按 hash 定位事件，只在受控环境用 `bac inspect --human --include-prompt --json` 逐字核对原文，再运行 doctor 和 verify 比较新增事件与历史缺口。
+
+本仓库为 Codex 和 Claude Code 提供项目钩子。两个钩子共用本地写入逻辑，按宿主与会话在写锁内分配消息序号，跳过可识别的子代理和空文本。缺少账本时返回 `captured=false`，受管项目可增加 `--required` 让钩子失败。
 
 - Codex 使用 `.codex/hooks.json`。在项目目录启动 Codex CLI，通过 `/hooks` 审阅并信任钩子。一次回合可包含多条补充输入，钩子保留宿主提供的 `turn_id`，并为每次提交分配独立序号。 [Codex hooks 官方文档](https://developers.openai.com/codex/hooks/)
 - Claude Code 使用 `.claude/settings.json`。从项目根目录启动即可加载项目设置。从子目录启动时可通过 `claude --settings /项目根目录/.claude/settings.json` 显式加载。Claude Code 提供会话 ID，未提供 Codex 的回合 ID。它也会将某些自动消息送进同一钩子，BAC 会跳过带代理 ID 或已知通知包裹的内容。宿主未标明来源且与普通输入同形的自动消息，单靠钩子无法可靠识别。 [Claude Code hooks 官方文档](https://code.claude.com/docs/en/hooks#userpromptsubmit)
 
-其它项目安装新版 BAC 后，在 `UserPromptSubmit` 中注册一次 `bac input hook --host codex` 或 `bac input hook --host claude-code`。其他宿主可在自己的提交入口通过标准输入调用 `bac input record --host <宿主名> --session-id <会话ID> --message-index <消息序号>`。消息序号应由宿主分配，重试时使用原值。原文为宿主交付的文本，图片、音频和附件内容不纳入原文记录。
+本仓库的 `tools/record-bac-input.py` 已启用 `--native-output`。其它项目安装包含该选项的 BAC 后，在 `UserPromptSubmit` 中注册一次 `bac input hook --host codex --native-output` 或 `bac input hook --host claude-code --native-output`。已有命令就地增加参数，避免重复注册。Codex CLI 0.153.4 会忽略带额外顶层字段的回执，即使原文已入账。该选项只输出宿主协议字段。单独调用 CLI 的脚本可省略此选项，继续读取顶层 `bac` 对象的 `captured`、`capture_status` 和 `input_event_hash`，失败时检查 `reason`。
+
+其他宿主可在自己的提交入口通过标准输入调用 `bac input record --host <宿主名> --session-id <会话ID> --message-index <消息序号>`。消息序号应由宿主分配，重试时使用原值。原文为宿主交付的文本，图片、音频和附件内容不纳入原文记录。
 
 包含私有内容的输入应使用独立私有账本。本仓库已忽略 `.bac-private/`。
 
@@ -488,11 +488,11 @@ bac --bac-file .bac-private/contribution.bac inspect --human --include-prompt --
   > .bac-private/human-prompts.json
 ```
 
-向私有账本自动写入时，可配置 `UserPromptSubmit` 命令 `bac --bac-file .bac-private/contribution.bac input hook --host claude-code`，Codex 使用 `--host codex`。现有配置可以保留旧参数 `--store-prompt`，它已没有开关作用。普通 `inspect` 展示摘要，带 `--include-prompt --json` 导出原文。账本和导出文件均包含可读原文。
+向私有账本自动写入时，可配置 `UserPromptSubmit` 命令 `bac --bac-file .bac-private/contribution.bac input hook --host claude-code --native-output`，Codex 使用 `--host codex`。现有配置可以保留旧参数 `--store-prompt`，它已没有开关作用。普通 `inspect` 展示摘要，带 `--include-prompt --json` 导出原文。账本和导出文件均包含可读原文。
 
 原文写在 `payload.prompt_text`，保留宿主交付的前后空白与换行。`input_provenance.prompt_text_hash` 是原文 UTF-8 字节的独立 SHA-256。已有的 `message_hash` 仍使用规范化文本。`bac verify` 核对两种摘要。`bac input import-log` 按日志格式识别输入块，保存对应的原始行，包括块内空行和换行符。命中敏感模式或加上原文后超过单条事件大小上限时，保留脱敏记录，事件和写入回执均标明原文缺失原因。敏感模式只能识别部分敏感文本。历史账本继续可读，重试时沿用原事件。含原文的新事件需升级 BAC 后验证。
 
-历史账本若只有摘要，可以使用受限的追加式补录。`bac input backfill --source-file Prompts.md --event-hash <旧事件hash>` 会从项目内日志追加新的人类输入事件，写入旧事件 hash、来源路径、行号、原文保存状态和补录时间。重复执行按来源区块幂等跳过，不会修改旧事件。补录只接受项目内的普通 UTF-8 文件，并检测符号链接和读取期间变化。
+只有在获得授权、取得可信原始日志并核实对应关系后，才使用追加式补录。缺少消息 hash 时须另核来源，不批量猜配。`bac input backfill --source-file Prompts.md --event-hash <旧事件hash>` 会从项目内日志追加新的人类输入事件，写入旧事件 hash、来源路径、行号、原文保存状态和补录时间。重复执行按来源区块幂等跳过，不会修改旧事件。补录只接受项目内的普通 UTF-8 文件，并检测符号链接和读取期间变化。
 
 ### 跨宿主显式接入
 
@@ -575,7 +575,7 @@ bac record --event-type ai_generation --source-type ai \
 
 `input import-log`
 
-从项目内 prompt log 补充导入人类输入证据。`--source-file` 必须位于项目根目录内，写入 `.bac` 时只记录相对路径、行号、消息 hash 和脱敏摘录。重复导入同一来源区块会被跳过。
+从项目内 prompt log 补充导入人类输入证据。`--source-file` 必须位于项目根目录内，写入 `.bac` 时记录相对路径、行号、消息 hash 和脱敏摘录，并保存原文或标明省略原因。重复导入同一来源区块会被跳过。
 
 `--json`
 
@@ -772,7 +772,7 @@ anchor_hash = sha256(canonical_json({
 - `source_type/trust_level`
 - `payload.summary`
 
-使用 `--json` 时，带 `payload.input_provenance` 的人类事件会额外展示输入来源摘要，例如 `channel`、`host`、`source_path`、行号、`classification` 和 `message_hash`。
+使用 `--json` 时，能分类的人类输入会显示 `input_capture.status`，并保留已有的 `entrypoint`、`diagnosed_at` 和脱敏后的 `reason`。默认不输出 `prompt_text`。带 `payload.input_provenance` 的人类事件会额外展示输入来源摘要，例如 `channel`、`host`、`source_path`、行号、`classification` 和 `message_hash`。
 
 新事件还显示 `intent_summary` 与 `intent_references`。`--human` 保留人类事件本身的原摘要，以 `intent_supplements` 附带关联 AI 事件的 ID、hash、时间、来源、摘要和证据，机器输出不改写为人类来源。默认未筛选时间线中 AI 事件仍独立显示；日期和数量筛选作用于人类父事件，关联理解覆盖全账本，保留其真实时间。文本显示区分 AI 提炼、人类提供和尚未理解的摘录。旧事件仍按原样展示。
 

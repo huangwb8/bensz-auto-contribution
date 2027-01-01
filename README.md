@@ -76,34 +76,36 @@ python -m pip install -e .
 
 ### Start a ledger and record a small session
 
-Run these commands from the project root. The default ledger is `docs/contribution.bac`; `bac init` creates `docs/` when needed.
+Check who can read the ledger first. The example uses the default `docs/contribution.bac` in a new project. For private input, add the global option `--bac-file .bac-private/contribution.bac` to every command, restrict access and exclude the file from version control. Keep secrets out of ledgers.
 
 ```bash
-# 1. Start a project-bound .bac container
+# Skip initialization for an existing ledger
 bac init
+bac input doctor --json
+bac inspect --human --json
 
-# 2. Capture the human requirement (the AI host should do this on receipt)
-bac input record \
-  --host codex \
-  --session-id s1 \
-  --message-index 1 \
-  --message-file /tmp/user-message.txt
+# Only submit unrecorded input. Replace the demo text and identifiers with actual host data
+printf '%s\n' 'Implement a hash-chain verifier.' 'Keep the existing commands.' | bac input record \
+  --host codex --session-id demo-1 --message-index 1 \
+  --summary "Implement the verifier and retain existing commands" --summary-source ai --json
 
-# 3. Record AI work and a tool observation as separate events
+# Record AI work and a tool observation as separate events
 bac record --event-type ai_generation --source-type ai \
   --summary "Implemented hash-chain verifier"
 bac record --event-type test_result --source-type tool \
   --summary "Unit tests passed" \
   --command-text "python -m pytest -q" --exit-code 0
 
-# 4. Verify and inspect the timeline
+# Verify and inspect the timeline
 bac verify
 bac inspect
 ```
 
 This checkout includes `UserPromptSubmit` hooks for Codex and Claude Code. Codex captures initial messages and mid-turn steering after you trust the hook in `/hooks`. Start Claude Code at the project root to load `.claude/settings.json`. Other hosts can call `bac input record --host <host-name>` when a user message arrives. A `Prompts.md` import provides supplementary evidence for historical inputs. See [host capture and original prompts](docs/bac-tutorial.md#宿主自动捕获与原文记录).
 
-Run `bac input doctor --json` before an AI session to inspect the ledger, project-local hooks, latest captured input and summary-only gaps. Native hooks return a structured `captured=false` response when the ledger is missing. Add `--required` to make that hook failure block the host. Use `bac input backfill --source-file Prompts.md --event-hash <event-hash>` to append original text for a historical summary-only instruction without rewriting history.
+Use one submission hook per host. The project wrapper uses `--native-output` so strict hosts can read the receipt. For a direct Codex integration, use `bac input hook --host codex --native-output`. Test it with an authorized, non-sensitive multiline message and locate exactly one event by the hash in `hookSpecificOutput.additionalContext` in `bac inspect --human --json`. Reuse a hook receipt for any linked AI interpretation. If no receipt arrives, check the host, session, message index and message digest first. Submit only trusted original text that is still missing. Reuse the same identifiers and text on retry.
+
+Check for `capture_status=full_text` and, for Shell receipts, `recorded_full_text=true`. Missing ledgers produce `captured=false` in native hooks. Use `--required` to make the hook fail. A successful summary-only `bac record` for a human instruction returns a warning and `recorded_full_text=false`. Both `bac verify --json` and `bac input doctor --json` count historical gaps and explicit summaries. Report missing text and use `bac input backfill` only with authorization and a verified original log.
 
 For local MCP, run these commands at the project root and add the exported JSON to the host or CC Switch MCP settings.
 
@@ -113,14 +115,13 @@ bac input harnesses --json
 bac input mcp-config --host gemini-cli
 ```
 
-Every human input entry point saves the original prompt, including native hooks, Shell, stdio MCP, and prompt log imports. Export the text with `bac inspect --human --include-prompt --json`. Use a private ledger for private input. BAC records an omission reason when the prompt matches a sensitive pattern or would exceed the event size limit.
+Native hooks, Shell, stdio MCP and prompt log imports save the original text by default. In a controlled environment, export it with `bac inspect --human --include-prompt --json`. Use a private ledger for private input. BAC records an omission reason when the prompt matches a sensitive pattern or would exceed the event size limit.
 
 The host should read the authorized context and summarize the specific goal, adopted scope, constraints and acceptance criteria. Pass `--summary "..." --summary-source ai`; use `human` only for a human-provided summary. Explicit summaries accept 1–4000 characters and are redacted without silent shortening. No summary means a labeled excerpt, with intent still uninterpreted.
 
 Use `--reference-json '[{"path":"docs/report.md","hash":"sha256:<64 hex digits>","locator":"Stages A/B"}]'` to bind the summary to the bytes the host read. `--reference-path docs/report.md` snapshots the file at collection time; use the hash form to detect changes since reading. Missing or changed files fail rather than produce invented evidence. If capture must happen first, append an interpretation later:
 
 ```bash
-bac input record --message-file /tmp/user-message.txt --json
 # Use input_event_hash from the response. A retry with the same session and message index returns it again.
 bac record --event-type ai_generation --source-type ai \
   --input-event-hash 'sha256:<original input event hash>' \

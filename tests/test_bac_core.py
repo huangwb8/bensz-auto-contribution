@@ -27,6 +27,23 @@ from bac.storage.bac_file import DEFAULT_BAC_FILE, append_event, initialize_bac_
 
 
 class BacCoreTests(unittest.TestCase):
+    def test_timeline_classifies_legacy_instructions_without_guessing_review_capture(self) -> None:
+        events = [
+            _timeline_event("2026-05-30T10:00:00Z", kind, "human", "Historical event")
+            for kind in ("human_instruction", "human_review", "human_approval", "human_instruction")
+        ]
+        events[-1]["payload"]["input_capture"] = {
+            "status": "manual_summary", "entrypoint": "manual_record", "reason": "token=private-fixture",
+            "prompt_text": "never export",
+        }
+        instruction, review, approval, manual = timeline(events)
+        self.assertEqual(instruction["input_capture"], {"status": "legacy_without_text"})
+        self.assertNotIn("input_capture", review)
+        self.assertNotIn("input_capture", approval)
+        self.assertEqual(manual["input_capture"], {
+            "status": "manual_summary", "entrypoint": "manual_record", "reason": "[REDACTED]",
+        })
+
     def test_event_hash_is_independent_of_json_key_order(self) -> None:
         event = {
             "format": FORMAT_VERSION,
@@ -1247,7 +1264,13 @@ class BacCoreTests(unittest.TestCase):
                 env=env,
             )
             self.assertEqual(verify_result.returncode, 0, verify_result.stderr)
-            self.assertEqual(json.loads(verify_result.stdout)["status"], "pass")
+            report = json.loads(verify_result.stdout)
+            self.assertEqual(report["status"], "warn")
+            self.assertEqual(report["input_capture"]["capture_gap_count"], 1)
+            self.assertTrue(any(
+                human_items[0]["event_id"] in warning and "human input capture gap (legacy_without_text)" in warning
+                for warning in report["warnings"]
+            ))
 
 
 class HashAttachTests(unittest.TestCase):

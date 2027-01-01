@@ -76,34 +76,36 @@ python -m pip install -e .
 
 ### 初始化并记录一次协作
 
-在目标项目根目录执行。默认账本是 `docs/contribution.bac`；如果 `docs/` 不存在，`bac init` 会自动创建。
+先核实目标账本的可见范围。以下示例在新项目根目录使用默认账本 `docs/contribution.bac`。私有输入应为每条命令加上全局选项 `--bac-file .bac-private/contribution.bac`，限制访问并排除版本跟踪。密钥不要入账。
 
 ```bash
-# 1. 创建与项目绑定的 .bac 容器
+# 已有账本跳过初始化
 bac init
+bac input doctor --json
+bac inspect --human --json
 
-# 2. 记录人类需求（AI tool 宿主收到消息时应立即执行）
-bac input record \
-  --host codex \
-  --session-id s1 \
-  --message-index 1 \
-  --message-file /tmp/user-message.txt
+# 仅在确认尚未记录时交付原文。接入时换成真实消息和宿主标识
+printf '%s\n' '请实现哈希链验证器。' '保留现有命令。' | bac input record \
+  --host codex --session-id demo-1 --message-index 1 \
+  --summary "实现验证器并保留现有命令" --summary-source ai --json
 
-# 3. 分开记录 AI 工作和工具观察
+# 分开记录 AI 工作和工具观察
 bac record --event-type ai_generation --source-type ai \
   --summary "实现哈希链验证器"
 bac record --event-type test_result --source-type tool \
   --summary "单元测试通过" \
   --command-text "python -m pytest -q" --exit-code 0
 
-# 4. 验证并查看时间线
+# 验证并查看时间线
 bac verify
 bac inspect
 ```
 
 本仓库提供 Codex 和 Claude Code 的 `UserPromptSubmit` 项目钩子。Codex 首次使用时在 `/hooks` 中审阅并信任 BAC 钩子，也可捕获回合中的补充输入。Claude Code 从项目根目录启动时读取 `.claude/settings.json`。其他宿主可在收到用户消息时调用 `bac input record --host <宿主名>`。`Prompts.md` 导入适合历史补录或交叉核验。详见 [宿主接入与原文记录](docs/bac-tutorial.md#宿主自动捕获与原文记录)。
 
-开始 AI 会话前可运行 `bac input doctor --json`，检查账本、项目级 hook、最近输入和摘要-only 缺口。账本缺失时，原生 hook 会返回结构化的 `captured=false`，受管项目可增加 `--required` 让 hook 失败。历史摘要-only 指令可用 `bac input backfill --source-file Prompts.md --event-hash <旧事件hash>` 追加原始文本证据，旧事件不会被覆盖。
+每个宿主只启用一个提交钩子。本仓库脚本已使用 `--native-output` 兼容严格解析回执的宿主。直接接入 Codex 时使用 `bac input hook --host codex --native-output`。配置存在无法证明捕获成功。用一条获准的非敏感多行消息验证，在 `bac inspect --human --json` 中按回执 `hookSpecificOutput.additionalContext` 中的 hash 定位唯一事件。已有钩子回执时复用该 hash 追加 AI 理解。无回执时先按宿主、会话、消息序号及消息摘要值核对，确认未入账且原文可信后才显式提交。重试复用相同标识和原文。
+
+检查 `capture_status=full_text`，Shell 回执还应有 `recorded_full_text=true`。原生钩子找不到账本会返回 `captured=false`，可用 `--required` 使钩子失败。通用 `bac record` 仅写入指令摘要时即使成功也会警告，并返回 `recorded_full_text=false`。`bac verify --json` 和 `bac input doctor --json` 均统计历史与显式摘要缺口。缺少原文时如实报告，取得授权及可核对的原始日志后才用 `bac input backfill` 追加证据。
 
 使用本地 MCP 时，在项目根目录运行以下命令，将导出的 JSON 添加到宿主或 CC Switch 的 MCP 配置。
 
@@ -113,14 +115,13 @@ bac input harnesses --json
 bac input mcp-config --host gemini-cli
 ```
 
-所有人类输入入口都必须保存原始 prompt，包括原生钩子、Shell、stdio MCP 和日志导入。用 `bac inspect --human --include-prompt --json` 导出原文。含私有内容的输入应写入私有账本。命中敏感模式或超出事件大小上限时，账本会记录原文缺失的原因。
+原生钩子、Shell、stdio MCP 和日志导入默认保存原文。仅在受控环境用 `bac inspect --human --include-prompt --json` 导出原文。含私有内容的输入应写入私有账本。命中敏感模式或超出事件大小上限时，账本会记录原文缺失的原因。
 
 宿主应先阅读授权范围内的必要材料，提炼具体目标、采纳范围、关键约束和验收要求，通过 `--summary "..." --summary-source ai` 保存；人类自行提供的摘要使用 `human`。显式摘要支持 1–4000 字符，经脱敏保存，不静默截断。不传摘要时仍立即捕获输入，但标明“摘录，尚未提炼意图”。
 
 通过 `--reference-json '[{"path":"docs/report.md","hash":"sha256:<64位hex>","locator":"阶段 A/B"}]'` 绑定宿主实际读取的字节。`--reference-path docs/report.md` 只采集当前文件快照；需检测阅读后版本变化时使用带 hash 的入口。文件缺失或变化会明确失败，不生成虚假证据。必须先捕获输入时，可随后追加理解：
 
 ```bash
-bac input record --message-file /tmp/user-message.txt --json
 # 使用响应中的 input_event_hash。以相同会话和消息序号重试时也返回原值。
 bac record --event-type ai_generation --source-type ai \
   --input-event-hash 'sha256:<原人类输入事件hash>' \

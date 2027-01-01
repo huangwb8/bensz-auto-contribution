@@ -160,7 +160,8 @@ try {
   await working.locator('.event-row').filter({ hasText: 'Working tree fixture' }).click();
   await assertOriginalPrompt(working);
   await working.locator('.event-row').filter({ hasText: 'HEAD fixture' }).click();
-  await working.getByText('This event has no stored original prompt.', { exact: true }).waitFor();
+  const legacyMessage = 'Only a summary was recorded. The legacy command did not capture the original prompt.';
+  await working.getByText(legacyMessage, { exact: true }).waitFor();
   await working.locator('#changes-tab').click();
   await assertChanges(working, 1, 'Index → Working tree');
   await working.locator('.event-row[data-source="human"][data-change="added"]').click();
@@ -202,6 +203,10 @@ try {
     throw new Error('Source labels were not localized.');
   }
   const chineseIndex = await localizedViews('zh-CN', '暂存区');
+  await chineseIndex.locator('#timeline-tab').click();
+  await chineseIndex.locator('.event-row').filter({ hasText: 'HEAD fixture' }).click();
+  await chineseIndex.getByText('仅记录摘要。旧版兼容命令未采集原文。', { exact: true }).waitFor();
+  await chineseIndex.locator('#changes-tab').click();
   await page.screenshot({ path: path.join(output, 'after-chinese-sides.jpg'), type: 'jpeg', quality: 85 });
   await chineseIndex.locator('#language').selectOption('en');
   indexView = await localizedViews('en', 'Index');
@@ -245,6 +250,13 @@ try {
     if (name === 'removed-event') {
       await assertChanges(frames[0], 1, 'Index → Working tree');
       await frames[0].locator('.event-row[data-change="removed"]').filter({ hasText: 'Index fixture' }).waitFor();
+    }
+    if (name === 'added') {
+      await frames[0].locator('#changes-tab').click();
+      await frames[0].locator('#baseline').selectOption('head-index');
+      await frames[0].locator('#compare').click();
+      await frames[0].locator('.event-row[data-change="added"]').filter({ hasText: 'HEAD fixture' }).click();
+      await frames[0].getByText(legacyMessage, { exact: true }).waitFor();
     }
     if (name === 'renamed') {
       await assertChanges(frames[0], 0, /contribution\.bac.*→ Index \(renamed\.bac\)/);

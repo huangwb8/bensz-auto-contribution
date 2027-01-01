@@ -24,6 +24,51 @@ def hook_payload(root, **kwargs):
     })
 
 
+def test_summary_receipts_and_capture_diagnostics(tmp_path, monkeypatch, capsys):
+    prompt = "  第一行\r\n第二行  \n"
+    summary = "同一摘要"
+
+    def invoke(*args, stdin=""):
+        code, output = run(tmp_path, monkeypatch, capsys, *args, "--json", stdin=stdin)
+        assert code == 0, output.err
+        assert "第一行" not in output.out and "private-fixture" not in output.out
+        return json.loads(output.out)
+
+    invoke("init", "--mode", "local")
+    manual = ("record", "--event-type", "human_instruction", "--source-type", "human", "--summary", summary)
+    explicit = invoke(*manual, "--summary-only-reason", "旧日志 password=private-fixture")
+    compat = invoke(*manual)
+    for receipt, status in [(explicit, "manual_summary"), (compat, "legacy_without_text")]:
+        assert receipt["status"] == "recorded"
+        assert receipt["capture_status"] == status
+        assert receipt["capture_entrypoint"] == "manual_record"
+        assert receipt["recorded_full_text"] is False
+        assert "bac input record" in receipt["warnings"][0]
+    assert explicit["capture_reason"] == "旧日志 [REDACTED]"
+
+    args = ("input", "record", "--host", "codex", "--session-id", "s", "--message-index", "1", "--summary", summary)
+    full = invoke(*args, stdin=prompt)
+    retry = invoke(*args, stdin=prompt)
+    assert retry["status"] == "skipped" and retry["input_event_hash"] == full["input_event_hash"]
+    assert retry["capture_status"] == "full_text" and retry["recorded_full_text"] is True
+    items = invoke("inspect", "--human")
+    assert [item["event_hash"] for item in items] == [explicit["head_hash"], compat["head_hash"], full["input_event_hash"]]
+    assert all(item["summary"] == summary and "prompt_text" not in item for item in items)
+    captures = [item["input_capture"] for item in items]
+    assert [c["entrypoint"] for c in captures] == ["manual_record", "manual_record", "shell"]
+    assert [c["status"] for c in captures] == ["manual_summary", "legacy_without_text", "full_text"]
+    assert captures[0]["reason"] == explicit["capture_reason"]
+    assert captures[1]["reason"] == "legacy_manual_record"
+    assert captures[2]["diagnosed_at"]
+    assert items[2]["input_provenance"]["prompt_text_hash"] == sha256_digest(prompt.encode())
+    report = invoke("verify")
+    doctor = invoke("input", "doctor")
+    assert not report["errors"]
+    assert report["input_capture"]["capture_gap_count"] == 2
+    assert all(doctor["input_capture"][k] == v for k, v in report["input_capture"].items())
+    assert any("2 human input capture gaps" in warning for warning in report["warnings"])
+
+
 def test_codex_steers_keep_distinct_human_inputs(tmp_path, monkeypatch, capsys):
     run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
     hook = hook_payload(tmp_path)
@@ -47,6 +92,14 @@ def test_codex_steers_keep_distinct_human_inputs(tmp_path, monkeypatch, capsys):
     assert len({p["message_hash"] for p in provenance}) == 1
     assert [e["payload"]["prompt_text"] for e in events] == ["继续"] * 3
     assert all(event["event_hash"] in notice for event, notice in zip(events, notices))
+
+
+def test_null_provenance_still_warns_about_missing_prompt(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    code, output = run(tmp_path, monkeypatch, capsys, "record", "--event-type", "human_instruction",
+                       "--source-type", "human", "--summary", "摘要", "--payload-json", '{"input_provenance":null}')
+    assert code == 0 and "capture_status: legacy_without_text" in output.out
+    assert "bac input record" in output.out
 
 
 def test_original_prompt_is_exact_and_export_is_explicit(tmp_path, monkeypatch, capsys):
@@ -90,7 +143,9 @@ def test_codex_hook_omits_raw_secrets_and_scope(tmp_path, monkeypatch, capsys):
     assert "prompt_text" not in payload
     assert payload["input_provenance"]["recorded_full_text"] is False
     assert payload["input_provenance"]["prompt_omission_reason"] == "sensitive_pattern"
-    assert not verify_events([genesis, event]).errors
+    report = verify_events([genesis, event])
+    assert not report.errors and report.input_capture["capture_gap_count"] == 0
+    assert report.input_capture["omitted_sensitive"] == 1
 
 
 def test_claude_hook_accepts_no_turn_id_and_has_independent_session_indices(tmp_path, monkeypatch, capsys):
@@ -167,7 +222,9 @@ def test_prompt_size_fallback_and_raw_fields_require_provenance(tmp_path, monkey
     events = read_events(tmp_path / DEFAULT_BAC_FILE)
     assert events[-1]["payload"]["input_provenance"]["prompt_omission_reason"] == "event_size_limit"
     assert "prompt_text" not in events[-1]["payload"]
-    assert not verify_events(events).errors
+    report = verify_events(events)
+    assert not report.errors and report.input_capture["capture_gap_count"] == 0
+    assert report.input_capture["omitted_size"] == 1
 
     forged = copy.deepcopy(events[-1])
     forged["payload"]["prompt_text"] = "fake raw text"
@@ -207,6 +264,12 @@ def test_prompt_log_preserves_source_lines_and_skips_legacy_import(tmp_path, mon
     _, old_event, imported = read_events(path)
     assert old_event == legacy
     assert imported["payload"]["prompt_text"] == raw
+    code, output = run(tmp_path, monkeypatch, capsys, "inspect", "--human", "--json")
+    assert code == 0
+    old, new = json.loads(output.out)
+    assert old["input_capture"]["status"] == "legacy_without_text"
+    assert old["input_capture"]["entrypoint"] == "input_record"
+    assert new["input_capture"]["status"] == "full_text"
     assert not verify_events(read_events(path)).errors
     code, output = run(tmp_path, monkeypatch, capsys, *args)
     result = json.loads(output.out)
@@ -231,6 +294,47 @@ def test_capture_status_doctor_and_required_hook_failure(tmp_path, monkeypatch, 
     doctor = json.loads(output.out)
     assert doctor["input_capture"]["full_text"] == 1
     assert doctor["hooks"]["codex"]["status"] == "missing"
+
+
+def test_native_hook_context_and_linked_interpretation(tmp_path, monkeypatch, capsys):
+    args = ("input", "hook", "--host", "codex", "--native-output", "--required")
+    prompt = "  第一行\n\n  第二行。"
+    submission = hook_payload(tmp_path, prompt=prompt)
+    code, output = run(tmp_path, monkeypatch, capsys, *args, stdin=submission)
+    assert code == 1 and "captured=false" in output.out and "ledger_missing" in output.out
+    assert set(json.loads(output.out)) == {"hookSpecificOutput"}
+
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    code, output = run(tmp_path, monkeypatch, capsys, *args, stdin=submission)
+    assert code == 0 and "第一行" not in output.out
+    response = json.loads(output.out)
+    assert set(response) == {"hookSpecificOutput"}
+    context = response["hookSpecificOutput"]["additionalContext"]
+    assert "capture_status=full_text" in context
+    path = tmp_path / DEFAULT_BAC_FILE
+    _, event = read_events(path)
+    assert event["event_hash"] in context and event["payload"]["prompt_text"] == prompt
+    code, _ = run(tmp_path, monkeypatch, capsys, "record", "--event-type", "ai_generation", "--source-type", "ai",
+                  "--input-event-hash", event["event_hash"], "--summary", "AI 补充理解")
+    assert code == 0
+    code, output = run(tmp_path, monkeypatch, capsys, "inspect", "--human", "--json")
+    item, = json.loads(output.out)
+    assert code == 0 and item["input_capture"]["entrypoint"] == "native_hook"
+    assert item["event_hash"] == event["event_hash"]
+    assert item["intent_supplements"][0]["source_type"] == "ai"
+    assert not verify_events(read_events(path)).errors
+
+
+def test_doctor_recognizes_project_hook_wrappers(tmp_path, monkeypatch, capsys):
+    run(tmp_path, monkeypatch, capsys, "init", "--mode", "local")
+    for host, file in [("codex", ".codex/hooks.json"), ("claude-code", ".claude/settings.json")]:
+        path = tmp_path / file
+        path.parent.mkdir()
+        command = f'python3 "$(git rev-parse --show-toplevel)/tools/record-bac-input.py" --host {host}'
+        path.write_text(json.dumps({"hooks": {"UserPromptSubmit": [{"hooks": [{"command": command}]}]}}))
+    code, output = run(tmp_path, monkeypatch, capsys, "input", "doctor", "--json")
+    assert code == 0
+    assert all(info["status"] == "configured" for info in json.loads(output.out)["hooks"].values())
 
 
 def test_backfill_appends_linked_event_and_is_idempotent(tmp_path, monkeypatch, capsys):
